@@ -1,0 +1,28 @@
+[package]
+name = "rstow"
+version = "0.1.0"
+edition = "2024"
+description = "A GNU stow alternative written in Rust"
+license = "GPL-3.0"
+
+[[bin]]
+name = "rstow"
+path = "src/main.rs"
+
+[lib]
+name = "rstow"
+path = "src/lib.rs"
+
+[dependencies]
+clap = { version = "4", features = ["derive"] }
+regex = "1"
+thiserror = "1"
+walkdir = "2"
+
+[dev-dependencies]
+tempfile = "3"
+
+[profile.release]
+opt-level = "z"
+lto = true
+strip = true
