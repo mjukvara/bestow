@@ -1,16 +1,16 @@
 [package]
-name = "rstow"
+name = "rusto"
 version = "0.1.0"
 edition = "2024"
 description = "A GNU stow alternative written in Rust"
 license = "GPL-3.0"
 
 [[bin]]
-name = "rstow"
+name = "rusto"
 path = "src/main.rs"
 
 [lib]
-name = "rstow"
+name = "rusto"
 path = "src/lib.rs"
 
 [dependencies]

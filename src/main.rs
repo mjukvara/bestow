@@ -2,7 +2,7 @@ use std::path::PathBuf;
 use std::process;
 
 use clap::Parser;
-use rstow::{Config, Operation, StowError, cli::Cli, ignore::Patterns, run};
+use rusto::{Config, Operation, StowError, cli::Cli, ignore::Patterns, run};
 
 fn main() {
     let cli = Cli::parse();
@@ -40,7 +40,7 @@ fn main() {
         let pkg_path = stow_dir.join(pkg);
         if !pkg_path.is_dir() {
             eprintln!(
-                "rstow: package not found: {pkg} (looked in {})",
+                "rusto: package not found: {pkg} (looked in {})",
                 stow_dir.display()
             );
             process::exit(1);
@@ -59,7 +59,7 @@ fn main() {
     let patterns = match Patterns::new(&cli.ignore, &cli.defer, &cli.override_) {
         Ok(p) => p,
         Err(e) => {
-            eprintln!("rstow: invalid pattern: {e}");
+            eprintln!("rusto: invalid pattern: {e}");
             process::exit(1);
         }
     };
@@ -67,10 +67,10 @@ fn main() {
     if let Err(e) = run(&config, &cli.packages, &patterns) {
         match &e {
             StowError::Conflicts(cs) => {
-                eprintln!("rstow: conflicts detected:\n{cs}");
+                eprintln!("rusto: conflicts detected:\n{cs}");
             }
             other => {
-                eprintln!("rstow: {other}");
+                eprintln!("rusto: {other}");
             }
         }
         process::exit(1);

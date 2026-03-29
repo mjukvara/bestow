@@ -415,7 +415,7 @@ fn plan_unstow_dir(
 pub fn execute_actions(actions: &[Action], config: &Config) -> Result<(), StowError> {
     for action in actions {
         if config.verbose >= 1 {
-            eprintln!("[rstow] {action}");
+            eprintln!("[rusto] {action}");
         }
         match action {
             Action::CreateSymlink { src, dst } => {

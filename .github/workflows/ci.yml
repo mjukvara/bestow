@@ -48,5 +48,5 @@ jobs:
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
-          name: rstow-${{ matrix.target }}
-          path: target/${{ matrix.target }}/release/rstow${{ matrix.os == 'windows-latest' && '.exe' || '' }}
+          name: rusto-${{ matrix.target }}
+          path: target/${{ matrix.target }}/release/rusto${{ matrix.os == 'windows-latest' && '.exe' || '' }}

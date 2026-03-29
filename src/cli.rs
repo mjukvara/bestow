@@ -3,10 +3,10 @@ use std::path::PathBuf;
 
 #[derive(Parser, Debug)]
 #[command(
-    name = "rstow",
+    name = "rusto",
     version,
     about = "A GNU stow alternative written in Rust",
-    long_about = "rstow manages symlink farms to install/uninstall packages (directories of files) \
+    long_about = "rusto manages symlink farms to install/uninstall packages (directories of files) \
                   into a target directory. It replicates core GNU stow functionality."
 )]
 pub struct Cli {
