@@ -5,9 +5,9 @@ use std::path::PathBuf;
 #[command(
     name = "rusto",
     version,
-    about = "A GNU stow alternative written in Rust",
+    about = "A symlink manager",
     long_about = "rusto manages symlink farms to install/uninstall packages (directories of files) \
-                  into a target directory. It replicates core GNU stow functionality."
+                  into a target directory. rusto is based on GNU Stow."
 )]
 pub struct Cli {
     /// Target directory where symlinks are created [default: parent of stow dir]
