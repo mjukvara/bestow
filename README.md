@@ -1,6 +1,8 @@
 # bestow
 
-A symlink farm manager, similar to GNU Stow, written in Rust. Works on Windows, macOS, and Linux.
+**Disclaimer**: Nearly all code was AI generated. I use and trust this tool myself.
+
+A symlink farm manager, similar to GNU Stow. Works on Windows, macOS, and Linux.
 
 bestow helps you manage dotfiles and software packages by creating symlinks in a target directory that point back into a stow directory. This lets you keep your configuration files organized in one place while making them appear in the locations your tools expect.
 
@@ -11,7 +13,8 @@ GNU Stow is a popular tool for managing symlink farms, but it only runs on Unix-
 ## Install
 
 ```
-cargo install --path .
+git clone https://github.com/dlon-org/bestow
+cd bestow; cargo install --path .
 ```
 
 ## Usage
