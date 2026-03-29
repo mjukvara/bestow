@@ -3,11 +3,11 @@ use std::path::PathBuf;
 
 #[derive(Parser, Debug)]
 #[command(
-    name = "rusto",
+    name = "bestow",
     version,
     about = "A symlink manager",
-    long_about = "rusto manages symlink farms to install/uninstall packages (directories of files) \
-                  into a target directory. rusto is based on GNU Stow.",
+    long_about = "bestow manages symlink farms to install/uninstall packages (directories of files) \
+                  into a target directory. bestow is based on GNU Stow.",
     arg_required_else_help = true
 )]
 pub struct Cli {

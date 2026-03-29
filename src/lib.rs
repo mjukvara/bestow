@@ -87,7 +87,7 @@ fn do_stow(config: &Config, packages: &[String], patterns: &Patterns) -> Result<
         let actions = plan_stow(pkg, config, patterns, &mut conflicts)?;
         if config.verbose >= 2 {
             for a in &actions {
-                eprintln!("[rusto] planned: {a}");
+                eprintln!("[bestow] planned: {a}");
             }
         }
         if !conflicts.is_empty() {
@@ -105,7 +105,7 @@ fn do_unstow(config: &Config, packages: &[String], patterns: &Patterns) -> Resul
         let actions = plan_unstow(pkg, config, patterns)?;
         if config.verbose >= 2 {
             for a in &actions {
-                eprintln!("[rusto] planned: {a}");
+                eprintln!("[bestow] planned: {a}");
             }
         }
         all_actions.extend(actions);

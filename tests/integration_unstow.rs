@@ -3,7 +3,7 @@ use std::path::Path;
 
 use tempfile::TempDir;
 
-use rusto::{Config, Operation, ignore::Patterns, run};
+use bestow::{Config, Operation, ignore::Patterns, run};
 
 fn make_config(stow_dir: &Path, target_dir: &Path, op: Operation) -> Config {
     Config {
