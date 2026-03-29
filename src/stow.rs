@@ -159,8 +159,15 @@ fn plan_stow_dir(
                     parent.join(&link_target)
                 };
 
-                // Check the target is a dir (it's a folded dir symlink)
-                if abs_target.is_dir() {
+                // Check if symlink already points to our source directory (already stowed)
+                let src_canon =
+                    std::fs::canonicalize(&src_path).unwrap_or_else(|_| src_path.clone());
+                let dst_canon =
+                    std::fs::canonicalize(&abs_target).unwrap_or_else(|_| abs_target.clone());
+                if src_canon == dst_canon {
+                    // Already correctly stowed — nothing to do
+                } else if abs_target.is_dir() {
+                    // Different stow package owns this dir — unfold and merge
                     actions.push(Action::Unfold {
                         dir: dst_path.clone(),
                         existing_link_target: link_target,
