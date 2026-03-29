@@ -91,11 +91,15 @@ pub fn plan_stow(
     if !package_dir.is_dir() {
         return Err(StowError::PackageNotFound(package.to_string()));
     }
+    // Canonicalize so relative symlink targets are computed correctly on
+    // platforms where temp/home dirs involve symlinks (e.g. /var → /private/var on macOS).
+    let package_dir = std::fs::canonicalize(&package_dir).unwrap_or(package_dir);
+    let target_dir = std::fs::canonicalize(&config.target_dir).unwrap_or(config.target_dir.clone());
 
     let mut actions = Vec::new();
     plan_stow_dir(
         &package_dir,
-        &config.target_dir,
+        &target_dir,
         &package_dir,
         config,
         patterns,
@@ -335,14 +339,12 @@ pub fn plan_unstow(
     if !package_dir.is_dir() {
         return Err(StowError::PackageNotFound(package.to_string()));
     }
+    // Canonicalize so symlink resolution works correctly on platforms where
+    // temp/home dirs involve symlinks (e.g. /var → /private/var on macOS).
+    let package_dir = std::fs::canonicalize(&package_dir).unwrap_or(package_dir);
+    let target_dir = std::fs::canonicalize(&config.target_dir).unwrap_or(config.target_dir.clone());
     let mut actions = Vec::new();
-    plan_unstow_dir(
-        &package_dir,
-        &config.target_dir,
-        config,
-        patterns,
-        &mut actions,
-    )?;
+    plan_unstow_dir(&package_dir, &target_dir, config, patterns, &mut actions)?;
     Ok(actions)
 }
 
