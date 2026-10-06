@@ -16,7 +16,7 @@ path = "src/lib.rs"
 [dependencies]
 clap = { version = "4", features = ["derive"] }
 regex = "1"
-thiserror = "1"
+thiserror = "2"
 walkdir = "2"
 
 [dev-dependencies]
