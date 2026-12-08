@@ -2,9 +2,11 @@
 # scanned when they change what is scanned, so that a newly published advisory
 # does not block unrelated work. The daily scan is what finds those.
 #
-# This does not use google/osv-scanner-action: its reusable workflows need
-# GitHub-hosted runners, its action needs Docker, which the ops runner lacks,
-# and its SARIF upload needs code scanning, which private repositories lack.
+# This does not use google/osv-scanner-action. It was written for the
+# self-hosted ops runner, which has no Docker, which the action needs, and for
+# a private repository, which has no code scanning, which its SARIF upload
+# needs.
+# It keeps running the pinned binary on GitHub-hosted runners too.
 #
 # To accept a finding, add it to osv-scanner.toml with a reason and an end date.
 name: osv-scanner
@@ -28,7 +30,7 @@ env:
 
 jobs:
   scan:
-    runs-on: ops
+    runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
