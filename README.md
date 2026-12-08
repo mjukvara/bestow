@@ -11,7 +11,7 @@ GNU Stow is a popular tool for managing symlink farms, but it only runs on Unix-
 ## Install
 
 ```
-cargo install --git https://github.com/dlon/bestow
+cargo install --git https://github.com/mjukvara/bestow
 ```
 
 ## Usage
