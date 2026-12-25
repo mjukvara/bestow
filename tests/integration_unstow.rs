@@ -153,3 +153,81 @@ fn test_unstow_only_own_package_links() {
     assert!(!target_dir.join("bin/foo").exists());
     assert!(is_symlink(&target_dir.join("bin/bar")));
 }
+
+#[test]
+fn test_unstow_keeps_unrelated_empty_dirs() {
+    let tmp = TempDir::new().unwrap();
+    let stow_dir = tmp.path().join("stow");
+    let target_dir = tmp.path().join("target");
+    write_file(&stow_dir.join("pkg/config/app/file"), "content");
+
+    // `config/app` exists, so the package is linked file by file
+    fs::create_dir_all(target_dir.join("config/app")).unwrap();
+    let unrelated = [
+        target_dir.join("Downloads/empty"),
+        target_dir.join("config/other"),
+    ];
+    for dir in &unrelated {
+        fs::create_dir_all(dir).unwrap();
+    }
+
+    let config = make_config(&stow_dir, &target_dir, Operation::Stow);
+    run(&config, &["pkg".to_string()], &empty_patterns()).unwrap();
+    assert!(is_symlink(&target_dir.join("config/app/file")));
+
+    let config = make_config(&stow_dir, &target_dir, Operation::Unstow);
+    run(&config, &["pkg".to_string()], &empty_patterns()).unwrap();
+
+    assert!(!target_dir.join("config/app").exists());
+    for dir in &unrelated {
+        assert!(dir.is_dir(), "{} should be kept", dir.display());
+    }
+}
+
+#[test]
+fn test_unstow_removes_emptied_parents() {
+    let tmp = TempDir::new().unwrap();
+    let stow_dir = tmp.path().join("stow");
+    let target_dir = tmp.path().join("target");
+    write_file(&stow_dir.join("pkg/a/b/one"), "one");
+    write_file(&stow_dir.join("pkg/a/c/two"), "two");
+    fs::create_dir_all(target_dir.join("a/b")).unwrap();
+    fs::create_dir_all(target_dir.join("a/c")).unwrap();
+
+    let config = make_config(&stow_dir, &target_dir, Operation::Stow);
+    run(&config, &["pkg".to_string()], &empty_patterns()).unwrap();
+    assert!(is_symlink(&target_dir.join("a/b/one")));
+    assert!(is_symlink(&target_dir.join("a/c/two")));
+
+    let config = make_config(&stow_dir, &target_dir, Operation::Unstow);
+    run(&config, &["pkg".to_string()], &empty_patterns()).unwrap();
+
+    assert!(!target_dir.join("a").exists());
+    assert!(target_dir.is_dir(), "the target itself should be kept");
+}
+
+#[cfg(unix)]
+#[test]
+fn test_unstow_ignores_unreadable_sibling_dir() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = TempDir::new().unwrap();
+    let stow_dir = tmp.path().join("stow");
+    let target_dir = tmp.path().join("target");
+    write_file(&stow_dir.join("pkg/file"), "content");
+    let unreadable = target_dir.join("unreadable");
+    fs::create_dir_all(&unreadable).unwrap();
+
+    let config = make_config(&stow_dir, &target_dir, Operation::Stow);
+    run(&config, &["pkg".to_string()], &empty_patterns()).unwrap();
+
+    fs::set_permissions(&unreadable, fs::Permissions::from_mode(0o000)).unwrap();
+    let config = make_config(&stow_dir, &target_dir, Operation::Unstow);
+    let result = run(&config, &["pkg".to_string()], &empty_patterns());
+    // Restored before any assertion, so that `TempDir` can clean up
+    fs::set_permissions(&unreadable, fs::Permissions::from_mode(0o755)).unwrap();
+
+    result.unwrap();
+    assert!(!is_symlink(&target_dir.join("file")));
+    assert!(unreadable.is_dir());
+}
