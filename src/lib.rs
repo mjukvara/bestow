@@ -121,7 +121,7 @@ fn do_unstow(config: &Config, packages: &[String], patterns: &Patterns) -> Resul
     execute_actions(&all_actions, config)?;
 
     // Clean up empty dirs left behind
-    cleanup_empty_dirs(&config.target_dir, &config.target_dir)?;
+    cleanup_empty_dirs(&all_actions, &config.target_dir)?;
 
     Ok(())
 }

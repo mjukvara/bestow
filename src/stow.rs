@@ -501,40 +501,36 @@ pub fn execute_actions(actions: &[Action], config: &Config) -> Result<(), StowEr
         }
     }
 
-    // Clean up empty dirs in target after unstow
     Ok(())
 }
 
-/// Remove empty directories in `dir` that were created by stow (bottom-up).
-/// Never removes `target_dir` itself, only subdirectories within it.
-pub fn cleanup_empty_dirs(dir: &Path, target_dir: &Path) -> Result<(), StowError> {
-    if !dir.is_dir() {
-        return Ok(());
-    }
-    let entries: Vec<_> = std::fs::read_dir(dir)
-        .map_err(|e| StowError::Io {
-            path: dir.to_path_buf(),
-            source: e,
-        })?
-        .filter_map(|e| e.ok())
-        .collect();
+/// Remove the directories under `target_dir` that were left empty by removing
+/// the links in `actions`. Never removes `target_dir` itself.
+pub fn cleanup_empty_dirs(actions: &[Action], target_dir: &Path) -> Result<(), StowError> {
+    // Planned paths are based on the canonical target directory.
+    let target_dir = std::fs::canonicalize(target_dir).unwrap_or_else(|_| target_dir.to_path_buf());
 
-    for entry in &entries {
-        let p = entry.path();
-        if p.is_dir() && !is_symlink(&p) {
-            cleanup_empty_dirs(&p, target_dir)?;
+    for action in actions {
+        let Action::RemoveSymlink { path } = action else {
+            continue;
+        };
+        let parents = path
+            .ancestors()
+            .skip(1)
+            .take_while(|dir| dir.starts_with(&target_dir) && *dir != target_dir);
+
+        for dir in parents {
+            // Reading fails if the directory went away with an earlier link, or
+            // if we may not list it. Neither leaves anything to clean up here.
+            let is_empty = std::fs::read_dir(dir).is_ok_and(|mut d| d.next().is_none());
+            if !is_empty {
+                break;
+            }
+            std::fs::remove_dir(dir).map_err(|e| StowError::Io {
+                path: dir.to_path_buf(),
+                source: e,
+            })?;
         }
-    }
-
-    // Check if now empty (entries may have been removed by recursion)
-    let is_empty = std::fs::read_dir(dir)
-        .map(|mut d| d.next().is_none())
-        .unwrap_or(false);
-    if is_empty && dir != target_dir {
-        std::fs::remove_dir(dir).map_err(|e| StowError::Io {
-            path: dir.to_path_buf(),
-            source: e,
-        })?;
     }
     Ok(())
 }
