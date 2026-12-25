@@ -1,7 +1,5 @@
 use std::path::{Path, PathBuf};
 
-use walkdir::WalkDir;
-
 use crate::{
     Config, StowError,
     conflict::{ConflictKind, ConflictSet},
@@ -539,16 +537,4 @@ pub fn cleanup_empty_dirs(dir: &Path, target_dir: &Path) -> Result<(), StowError
         })?;
     }
     Ok(())
-}
-
-/// Collect all entries in a package dir via walkdir (for logging).
-#[allow(dead_code)]
-pub fn walk_package(package_dir: &Path, patterns: &Patterns) -> Vec<PathBuf> {
-    WalkDir::new(package_dir)
-        .min_depth(1)
-        .into_iter()
-        .filter_map(|e| e.ok())
-        .filter(|e| !patterns.should_ignore(e.path()))
-        .map(|e| e.path().to_path_buf())
-        .collect()
 }
