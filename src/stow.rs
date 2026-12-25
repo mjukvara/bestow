@@ -1,3 +1,4 @@
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
 use crate::{
@@ -6,6 +7,10 @@ use crate::{
     ignore::Patterns,
     symlink::{create_symlink, is_stow_symlink, is_symlink, read_link_target},
 };
+
+/// Appended to a package file's name for the copy made when adopting a file
+/// from another filesystem.
+const ADOPT_COPY_SUFFIX: &str = ".bestow-adopt";
 
 /// A planned filesystem action collected before any changes are made.
 #[derive(Debug)]
@@ -19,6 +24,11 @@ pub enum Action {
     },
     RemoveSymlink {
         path: PathBuf,
+    },
+    /// Move the target's file over the package's file.
+    Adopt {
+        target: PathBuf,
+        package_file: PathBuf,
     },
     /// Unfold a folded directory symlink into a real dir with per-file symlinks.
     Unfold {
@@ -35,6 +45,15 @@ impl std::fmt::Display for Action {
             }
             Action::CreateDir { path } => write!(f, "mkdir {}", path.display()),
             Action::RemoveSymlink { path } => write!(f, "remove symlink {}", path.display()),
+            Action::Adopt {
+                target,
+                package_file,
+            } => write!(
+                f,
+                "adopt {} into {}",
+                target.display(),
+                package_file.display()
+            ),
             Action::Unfold {
                 dir,
                 existing_link_target,
@@ -245,19 +264,7 @@ fn plan_stow_dir(
                     }
                 } else {
                     // Symlink not owned by stow
-                    if config.adopt {
-                        // Move existing file into package, then stow
-                        let src_abs =
-                            std::fs::canonicalize(&src_path).unwrap_or_else(|_| src_path.clone());
-                        let rel = relative_path(&dst_path, &src_abs);
-                        actions.push(Action::RemoveSymlink {
-                            path: dst_path.clone(),
-                        });
-                        actions.push(Action::CreateSymlink {
-                            src: rel,
-                            dst: dst_path,
-                        });
-                    } else if patterns.should_defer(&dst_path) {
+                    if patterns.should_defer(&dst_path) {
                         // defer
                     } else if patterns.should_override(&dst_path) {
                         let src_abs =
@@ -278,14 +285,16 @@ fn plan_stow_dir(
                 // Regular file in the way
                 if patterns.should_defer(&dst_path) {
                     // defer: skip
-                } else if config.adopt {
-                    // Move it into the package first
-                    let src_abs =
-                        std::fs::canonicalize(&src_path).unwrap_or_else(|_| src_path.clone());
-                    let rel = relative_path(&dst_path, &src_abs);
-                    // We push a special "adopt" version — handled in execute
-                    actions.push(Action::RemoveSymlink {
-                        path: dst_path.clone(),
+                } else if config.adopt
+                    && dst_path.is_file()
+                    && !is_in_stow_dir(&dst_path, &config.stow_dir)
+                {
+                    // The move replaces `src_path` itself, even if it is a symlink,
+                    // so link to it rather than to what it resolves to now.
+                    let rel = relative_path(&dst_path, &src_path);
+                    actions.push(Action::Adopt {
+                        target: dst_path.clone(),
+                        package_file: src_path,
                     });
                     actions.push(Action::CreateSymlink {
                         src: rel,
@@ -309,6 +318,14 @@ fn plan_stow_dir(
         }
     }
     Ok(())
+}
+
+/// Returns true if `path` resolves to somewhere inside `stow_dir`, as it does
+/// when one of its parents is a folded directory. Such a file belongs to a package.
+fn is_in_stow_dir(path: &Path, stow_dir: &Path) -> bool {
+    let path = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let stow_dir = std::fs::canonicalize(stow_dir).unwrap_or_else(|_| stow_dir.to_path_buf());
+    path.starts_with(stow_dir)
 }
 
 /// Plan stow into a directory that will be unfolded at execution time.
@@ -447,13 +464,17 @@ pub fn execute_actions(actions: &[Action], config: &Config) -> Result<(), StowEr
                         source: e,
                     })?;
                 } else if path.is_file() {
-                    // adopt: remove regular file (will be replaced by symlink)
+                    // override: remove regular file (will be replaced by symlink)
                     std::fs::remove_file(path).map_err(|e| StowError::Io {
                         path: path.clone(),
                         source: e,
                     })?;
                 }
             }
+            Action::Adopt {
+                target,
+                package_file,
+            } => move_file(target, package_file)?,
             Action::Unfold {
                 dir,
                 existing_link_target,
@@ -504,6 +525,51 @@ pub fn execute_actions(actions: &[Action], config: &Config) -> Result<(), StowEr
     Ok(())
 }
 
+/// Move the file `from` over `to`, also when they are on different filesystems.
+fn move_file(from: &Path, to: &Path) -> Result<(), StowError> {
+    match std::fs::rename(from, to) {
+        // Renaming does nothing if both are hard links to the same file.
+        Ok(()) if from.symlink_metadata().is_ok() => remove_file(from),
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == ErrorKind::CrossesDevices => move_file_by_copy(from, to),
+        Err(source) => Err(StowError::Io {
+            path: from.to_path_buf(),
+            source,
+        }),
+    }
+}
+
+/// Copy `from` next to `to` before replacing `to`, so that a failed copy leaves
+/// both files as they were.
+fn move_file_by_copy(from: &Path, to: &Path) -> Result<(), StowError> {
+    let mut copy = to.as_os_str().to_owned();
+    copy.push(ADOPT_COPY_SUFFIX);
+    let copy = PathBuf::from(copy);
+
+    // Fails if the name is taken, rather than overwriting a file of the user's.
+    std::fs::File::create_new(&copy).map_err(|source| StowError::Io {
+        path: copy.clone(),
+        source,
+    })?;
+    let copied = std::fs::copy(from, &copy).and_then(|_| std::fs::rename(&copy, to));
+    if let Err(source) = copied {
+        // The first error is the one to report.
+        let _ = std::fs::remove_file(&copy);
+        return Err(StowError::Io {
+            path: to.to_path_buf(),
+            source,
+        });
+    }
+    remove_file(from)
+}
+
+fn remove_file(path: &Path) -> Result<(), StowError> {
+    std::fs::remove_file(path).map_err(|source| StowError::Io {
+        path: path.to_path_buf(),
+        source,
+    })
+}
+
 /// Remove the directories under `target_dir` that were left empty by removing
 /// the links in `actions`. Never removes `target_dir` itself.
 pub fn cleanup_empty_dirs(actions: &[Action], target_dir: &Path) -> Result<(), StowError> {
@@ -533,4 +599,60 @@ pub fn cleanup_empty_dirs(actions: &[Action], target_dir: &Path) -> Result<(), S
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+
+    use tempfile::TempDir;
+
+    use super::*;
+
+    #[test]
+    fn move_by_copy_replaces_destination() {
+        let tmp = TempDir::new().unwrap();
+        let from = tmp.path().join("from");
+        let to = tmp.path().join("to");
+        fs::write(&from, "new").unwrap();
+        fs::write(&to, "old").unwrap();
+
+        move_file_by_copy(&from, &to).unwrap();
+
+        assert_eq!(fs::read_to_string(&to).unwrap(), "new");
+        assert_eq!(fs::read_dir(tmp.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn failed_move_by_copy_keeps_both_files() {
+        let tmp = TempDir::new().unwrap();
+        let from = tmp.path().join("from");
+        // A file cannot replace a directory.
+        let to = tmp.path().join("to");
+        fs::write(&from, "new").unwrap();
+        fs::create_dir(&to).unwrap();
+
+        move_file_by_copy(&from, &to).unwrap_err();
+
+        assert_eq!(fs::read_to_string(&from).unwrap(), "new");
+        assert!(to.is_dir());
+        assert_eq!(fs::read_dir(tmp.path()).unwrap().count(), 2);
+    }
+
+    #[test]
+    fn move_by_copy_keeps_file_with_name_of_copy() {
+        let tmp = TempDir::new().unwrap();
+        let from = tmp.path().join("from");
+        let to = tmp.path().join("to");
+        let taken = tmp.path().join(format!("to{ADOPT_COPY_SUFFIX}"));
+        fs::write(&from, "new").unwrap();
+        fs::write(&to, "old").unwrap();
+        fs::write(&taken, "taken").unwrap();
+
+        move_file_by_copy(&from, &to).unwrap_err();
+
+        assert_eq!(fs::read_to_string(&from).unwrap(), "new");
+        assert_eq!(fs::read_to_string(&to).unwrap(), "old");
+        assert_eq!(fs::read_to_string(&taken).unwrap(), "taken");
+    }
 }

@@ -53,35 +53,147 @@ fn test_conflict_existing_file() {
     );
 }
 
-#[test]
-fn test_adopt_resolves_conflict() {
-    let tmp = TempDir::new().unwrap();
+/// Create `stow` and `target` directories in `tmp`, and a config that adopts.
+fn adopt_config(tmp: &TempDir) -> Config {
     let stow_dir = tmp.path().join("stow");
     let target_dir = tmp.path().join("target");
     fs::create_dir_all(&stow_dir).unwrap();
     fs::create_dir_all(&target_dir).unwrap();
-
-    write_file(&stow_dir.join("pkg/file.txt"), "package version");
-    write_file(&target_dir.join("file.txt"), "existing version");
-
-    let config = Config {
-        stow_dir: stow_dir.clone(),
-        target_dir: target_dir.clone(),
-        operation: Operation::Stow,
-        dry_run: false,
+    Config {
         adopt: true,
-        verbose: 0,
-    };
+        ..make_config(&stow_dir, &target_dir)
+    }
+}
+
+fn is_symlink(path: &Path) -> bool {
+    path.symlink_metadata().unwrap().file_type().is_symlink()
+}
+
+#[test]
+fn test_adopt_moves_target_file_into_package() {
+    let tmp = TempDir::new().unwrap();
+    let config = adopt_config(&tmp);
+    let package_file = config.stow_dir.join("pkg/file.txt");
+    let target_file = config.target_dir.join("file.txt");
+    write_file(&package_file, "package version");
+    write_file(&target_file, "existing version");
+
     run(&config, &["pkg".to_string()], &empty_patterns()).unwrap();
 
-    // After adopt, target/file.txt should be a symlink to pkg/file.txt
-    let link = target_dir.join("file.txt");
-    assert!(
-        link.symlink_metadata()
-            .map(|m| m.file_type().is_symlink())
-            .unwrap_or(false),
-        "should be a symlink after adopt"
+    assert!(!is_symlink(&package_file));
+    assert!(is_symlink(&target_file));
+    assert_eq!(
+        fs::read_to_string(&package_file).unwrap(),
+        "existing version"
     );
+    assert_eq!(
+        fs::read_to_string(&target_file).unwrap(),
+        "existing version"
+    );
+}
+
+#[test]
+fn test_adopt_dry_run_changes_nothing() {
+    let tmp = TempDir::new().unwrap();
+    let config = Config {
+        dry_run: true,
+        ..adopt_config(&tmp)
+    };
+    let package_file = config.stow_dir.join("pkg/file.txt");
+    let target_file = config.target_dir.join("file.txt");
+    write_file(&package_file, "package version");
+    write_file(&target_file, "existing version");
+
+    run(&config, &["pkg".to_string()], &empty_patterns()).unwrap();
+
+    assert!(!is_symlink(&target_file));
+    assert_eq!(
+        fs::read_to_string(&package_file).unwrap(),
+        "package version"
+    );
+    assert_eq!(
+        fs::read_to_string(&target_file).unwrap(),
+        "existing version"
+    );
+}
+
+#[test]
+fn test_adopt_hard_link_to_package_file() {
+    let tmp = TempDir::new().unwrap();
+    let config = adopt_config(&tmp);
+    let package_file = config.stow_dir.join("pkg/file.txt");
+    let target_file = config.target_dir.join("file.txt");
+    write_file(&package_file, "shared");
+    fs::hard_link(&package_file, &target_file).unwrap();
+
+    run(&config, &["pkg".to_string()], &empty_patterns()).unwrap();
+
+    assert!(is_symlink(&target_file));
+    assert_eq!(fs::read_to_string(&target_file).unwrap(), "shared");
+}
+
+/// The other package's file looks like a regular file in the target, because
+/// only the directory above it is a link.
+#[test]
+fn test_adopt_leaves_files_of_other_packages() {
+    let tmp = TempDir::new().unwrap();
+    let config = adopt_config(&tmp);
+    let file_a = config.stow_dir.join("pkgA/bin/tool");
+    let file_b = config.stow_dir.join("pkgB/bin/tool");
+    write_file(&file_a, "tool from pkgA");
+    write_file(&file_b, "tool from pkgB");
+    run(&config, &["pkgA".to_string()], &empty_patterns()).unwrap();
+
+    let result = run(&config, &["pkgB".to_string()], &empty_patterns());
+
+    assert!(matches!(result, Err(StowError::Conflicts(_))));
+    assert_eq!(fs::read_to_string(&file_a).unwrap(), "tool from pkgA");
+    assert_eq!(fs::read_to_string(&file_b).unwrap(), "tool from pkgB");
+}
+
+#[cfg(unix)]
+#[test]
+fn test_adopt_reports_foreign_symlink() {
+    let tmp = TempDir::new().unwrap();
+    let config = adopt_config(&tmp);
+    let package_file = config.stow_dir.join("pkg/file.txt");
+    let target_file = config.target_dir.join("file.txt");
+    write_file(&package_file, "package version");
+    write_file(&tmp.path().join("elsewhere.txt"), "elsewhere");
+    std::os::unix::fs::symlink("../elsewhere.txt", &target_file).unwrap();
+
+    let result = run(&config, &["pkg".to_string()], &empty_patterns());
+
+    assert!(matches!(result, Err(StowError::Conflicts(_))));
+    assert_eq!(fs::read_to_string(&target_file).unwrap(), "elsewhere");
+    assert_eq!(
+        fs::read_to_string(&package_file).unwrap(),
+        "package version"
+    );
+}
+
+/// The package's file may itself be a link, which the adopted file replaces.
+#[cfg(unix)]
+#[test]
+fn test_adopt_replaces_symlink_in_package() {
+    let tmp = TempDir::new().unwrap();
+    let config = adopt_config(&tmp);
+    let package_file = config.stow_dir.join("pkg/file.txt");
+    let linked_file = tmp.path().join("elsewhere.txt");
+    let target_file = config.target_dir.join("file.txt");
+    write_file(&linked_file, "elsewhere");
+    fs::create_dir_all(config.stow_dir.join("pkg")).unwrap();
+    std::os::unix::fs::symlink(&linked_file, &package_file).unwrap();
+    write_file(&target_file, "existing version");
+
+    run(&config, &["pkg".to_string()], &empty_patterns()).unwrap();
+
+    assert_eq!(
+        fs::read_to_string(&target_file).unwrap(),
+        "existing version"
+    );
+    assert!(!is_symlink(&package_file));
+    assert_eq!(fs::read_to_string(&linked_file).unwrap(), "elsewhere");
 }
 
 #[test]
