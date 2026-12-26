@@ -20,15 +20,15 @@ pub struct Cli {
     pub stow_dir: Option<PathBuf>,
 
     /// Stow packages (default action)
-    #[arg(short = 'S', long = "stow")]
+    #[arg(short = 'S', long = "stow", group = "action")]
     pub stow: bool,
 
     /// Unstow/delete packages
-    #[arg(short = 'D', long = "delete")]
+    #[arg(short = 'D', long = "delete", group = "action")]
     pub delete: bool,
 
     /// Restow packages (unstow then stow)
-    #[arg(short = 'R', long = "restow")]
+    #[arg(short = 'R', long = "restow", group = "action")]
     pub restow: bool,
 
     /// Dry run: simulate without making changes
@@ -131,6 +131,16 @@ mod tests {
             for flag in [short, long] {
                 let cli = parse(&[flag, "pkg"]);
                 assert_eq!((cli.stow, cli.delete, cli.restow), expected, "{flag}");
+            }
+        }
+    }
+
+    #[test]
+    fn different_actions_conflict() {
+        for flags in [["-S", "-D"], ["-S", "-R"], ["-D", "-R"]] {
+            let [first, second] = flags;
+            for args in [[first, "p", second, "q"], [second, "p", first, "q"]] {
+                assert_eq!(parse_err(&args), ErrorKind::ArgumentConflict, "{args:?}");
             }
         }
     }
