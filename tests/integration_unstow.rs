@@ -231,3 +231,74 @@ fn test_unstow_ignores_unreadable_sibling_dir() {
     assert!(!is_symlink(&target_dir.join("file")));
     assert!(unreadable.is_dir());
 }
+
+/// Stow the packages `p` and `q`, whose files are given, one after the other, and
+/// return the links in the target. Check that unstowing both leaves nothing.
+fn stow_and_unstow_both(files: &[&str], patterns: &Patterns) -> Vec<String> {
+    let tmp = TempDir::new().unwrap();
+    let stow_dir = tmp.path().join("stow");
+    let target_dir = tmp.path().join("target");
+    fs::create_dir_all(&target_dir).unwrap();
+    for file in files {
+        write_file(&stow_dir.join(file), "content");
+    }
+    let packages = ["p".to_string(), "q".to_string()];
+
+    let config = make_config(&stow_dir, &target_dir, Operation::Stow);
+    for package in &packages {
+        run(&config, std::slice::from_ref(package), patterns).unwrap();
+    }
+    let mut links = Vec::new();
+    list_links(&target_dir, "", &mut links);
+    links.sort();
+
+    let config = make_config(&stow_dir, &target_dir, Operation::Unstow);
+    run(&config, &packages, patterns).unwrap();
+    let left: Vec<_> = fs::read_dir(&target_dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    assert!(left.is_empty(), "left in the target: {left:?}");
+
+    links
+}
+
+/// Add the links below `dir` to `links`, as paths starting with `prefix`.
+fn list_links(dir: &Path, prefix: &str, links: &mut Vec<String>) {
+    for entry in fs::read_dir(dir).unwrap() {
+        let entry = entry.unwrap();
+        let name = format!("{prefix}{}", entry.file_name().to_str().unwrap());
+        if is_symlink(&entry.path()) {
+            links.push(name);
+        } else {
+            list_links(&entry.path(), &format!("{name}/"), links);
+        }
+    }
+}
+
+#[test]
+fn test_unfolding_skips_ignored_files() {
+    let files = [
+        "p/d/a",
+        "p/d/a~",
+        "p/d/x.orig",
+        "p/d/.git/config",
+        "p/d/README",
+        "q/d/b",
+    ];
+    let patterns = Patterns::new(&["^README$".to_string()], &[], &[]).unwrap();
+
+    let links = stow_and_unstow_both(&files, &patterns);
+
+    assert_eq!(links, ["d/a", "d/b"]);
+}
+
+/// Unfolding `d/e` would leave an empty directory there.
+#[test]
+fn test_directories_with_only_ignored_files_stay_folded() {
+    let files = ["p/d/e/a~", "q/d/e/b~"];
+
+    let links = stow_and_unstow_both(&files, &empty_patterns());
+
+    assert_eq!(links, ["d/e"]);
+}

@@ -126,5 +126,5 @@ fn run_plan(
         }
         return Ok(());
     }
-    execute_actions(&plan.actions, config)
+    execute_actions(&plan.actions, config, patterns)
 }

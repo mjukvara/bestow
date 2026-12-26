@@ -35,7 +35,8 @@ pub enum Action {
         target: PathBuf,
         package_file: PathBuf,
     },
-    /// Unfold a folded directory symlink into a real dir with per-file symlinks.
+    /// Unfold a folded directory symlink into a real dir with per-file symlinks,
+    /// except to ignored files.
     Unfold {
         dir: PathBuf,
         existing_link_target: PathBuf,
@@ -327,11 +328,15 @@ fn plan_stow_dir(
                 if owner == src_abs {
                     // Already stowed
                 } else if src_is_dir && owner.is_dir() {
-                    // A different package owns this directory -- unfold and merge
-                    plan.unfold(dst_path.clone(), owner);
-                    plan_stow_dir(
-                        &src_path, &dst_path, true, config, patterns, conflicts, plan,
-                    )?;
+                    // A different package owns this directory -- unfold and merge.
+                    // With nothing to merge, unfolding could leave an empty
+                    // directory that no package's links lead unstowing to.
+                    if has_entries_to_stow(&src_path, patterns)? {
+                        plan.unfold(dst_path.clone(), owner);
+                        plan_stow_dir(
+                            &src_path, &dst_path, true, config, patterns, conflicts, plan,
+                        )?;
+                    }
                 } else if patterns.should_defer(&dst_path) {
                     // defer: skip
                 } else if !src_is_dir && !in_stow_dir && patterns.should_override(&dst_path) {
@@ -368,6 +373,20 @@ fn plan_stow_dir(
         }
     }
     Ok(())
+}
+
+/// Returns true if `dir` in a package has any entry that is not ignored.
+fn has_entries_to_stow(dir: &Path, patterns: &Patterns) -> Result<bool, StowError> {
+    let io_error = |source| StowError::Io {
+        path: dir.to_path_buf(),
+        source,
+    };
+    for entry in std::fs::read_dir(dir).map_err(io_error)? {
+        if !patterns.should_ignore(&entry.map_err(io_error)?.path()) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Returns true if `path` resolves to somewhere inside `stow_dir`, as it does
@@ -463,7 +482,11 @@ fn plan_unstow_dir(
 }
 
 /// Execute a list of planned actions.
-pub fn execute_actions(actions: &[Action], config: &Config) -> Result<(), StowError> {
+pub fn execute_actions(
+    actions: &[Action],
+    config: &Config,
+    patterns: &Patterns,
+) -> Result<(), StowError> {
     for action in actions {
         if config.verbose >= 1 {
             eprintln!("[bestow] {action}");
@@ -523,7 +546,9 @@ pub fn execute_actions(actions: &[Action], config: &Config) -> Result<(), StowEr
                     source: e,
                 })?;
 
-                // Re-create individual symlinks for everything in the old target
+                // Re-create individual symlinks for what stowing the old target
+                // into a real directory would have linked. Unstowing skips ignored
+                // files, so links to them would be left behind.
                 if abs_target.is_dir() {
                     for entry in std::fs::read_dir(&abs_target).map_err(|e| StowError::Io {
                         path: abs_target.clone(),
@@ -534,6 +559,9 @@ pub fn execute_actions(actions: &[Action], config: &Config) -> Result<(), StowEr
                             source: e,
                         })?;
                         let inner_src = entry.path();
+                        if patterns.should_ignore(&inner_src) {
+                            continue;
+                        }
                         let inner_dst = dir.join(entry.file_name());
                         let inner_abs =
                             std::fs::canonicalize(&inner_src).unwrap_or_else(|_| inner_src.clone());

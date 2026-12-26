@@ -284,6 +284,24 @@ fn test_dry_run_plans_shared_directories_as_stowed() {
     assert_eq!(dry, real);
 }
 
+#[test]
+fn test_dry_run_unfolds_directory_with_ignored_files() {
+    let tmp = TempDir::new().unwrap();
+    let stow_dir = tmp.path().join("stow");
+    let target_dir = tmp.path().join("target");
+    fs::create_dir_all(&target_dir).unwrap();
+    write_file(&stow_dir.join("pkgA/a/one~"), "one");
+    write_file(&stow_dir.join("pkgA/a/b/one~"), "one");
+    write_file(&stow_dir.join("pkgB/a/two"), "two");
+    write_file(&stow_dir.join("pkgB/a/b/two~"), "two");
+    write_file(&stow_dir.join("pkgC/a/b/three"), "three");
+
+    let [dry, real] = dry_and_real_actions(&stow_dir, &target_dir, &["pkgA", "pkgB", "pkgC"]);
+
+    assert!(!real.is_empty());
+    assert_eq!(dry, real);
+}
+
 /// The first package's directory is folded in the target before the run.
 #[test]
 fn test_dry_run_plans_already_folded_directory_as_stowed() {
