@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
@@ -26,6 +26,10 @@ pub enum Action {
     RemoveSymlink {
         path: PathBuf,
     },
+    /// Remove a directory that earlier actions left empty.
+    RemoveDir {
+        path: PathBuf,
+    },
     /// Move the target's file over the package's file.
     Adopt {
         target: PathBuf,
@@ -46,6 +50,7 @@ impl std::fmt::Display for Action {
             }
             Action::CreateDir { path } => write!(f, "mkdir {}", path.display()),
             Action::RemoveSymlink { path } => write!(f, "remove symlink {}", path.display()),
+            Action::RemoveDir { path } => write!(f, "rmdir {}", path.display()),
             Action::Adopt {
                 target,
                 package_file,
@@ -98,10 +103,10 @@ fn relative_path(from: &Path, to: &Path) -> PathBuf {
     rel
 }
 
-/// Actions planned for stowing, and what they will change in the target.
+/// Planned actions, and what they will change in the target.
 ///
-/// Packages added to the same plan are planned as if the actions of the earlier
-/// ones had already run.
+/// Packages stowed by the same plan are planned as if the actions before them had
+/// already run. Unstowing has to be planned first.
 #[derive(Debug, Default)]
 pub struct StowPlan {
     pub actions: Vec<Action>,
@@ -111,6 +116,8 @@ pub struct StowPlan {
     /// entries each will hold links to. On disk, paths in them still lead into
     /// that directory, so they must not be looked up there.
     unfolded: HashMap<PathBuf, PathBuf>,
+    /// Links and directories that unstowing will remove.
+    removed: HashSet<PathBuf>,
 }
 
 impl StowPlan {
@@ -127,6 +134,11 @@ impl StowPlan {
             && let Some(dir) = self.unfolded.get(parent)
         {
             return Ok(Existing::after_unfold(dir.join(name)));
+        }
+        // Checked last, as a removed directory may have been linked and unfolded
+        // again since.
+        if self.removed.contains(path) {
+            return Ok(Existing::Nothing);
         }
         Existing::at(path)
     }
@@ -154,6 +166,51 @@ impl StowPlan {
             dir: dir.clone(),
         });
         self.unfolded.insert(dir, owner);
+    }
+
+    /// Plan removing a package's link at `path`.
+    fn unlink(&mut self, path: PathBuf) {
+        // Several packages, or one named twice, may lead to the same link.
+        if self.removed.insert(path.clone()) {
+            self.actions.push(Action::RemoveSymlink { path });
+        }
+    }
+
+    /// Plan removing the directories under `target_dir` that will be empty once
+    /// the planned links are gone. Never removes `target_dir` itself.
+    fn remove_emptied_dirs(&mut self, target_dir: &Path) {
+        let links: Vec<_> = self
+            .actions
+            .iter()
+            .filter_map(|action| match action {
+                Action::RemoveSymlink { path } => Some(path.clone()),
+                _ => None,
+            })
+            .collect();
+        for link in &links {
+            let parents = link
+                .ancestors()
+                .skip(1)
+                .take_while(|dir| dir.starts_with(target_dir) && *dir != target_dir);
+
+            for dir in parents {
+                if self.removed.contains(dir) || !self.will_be_empty(dir) {
+                    break;
+                }
+                self.removed.insert(dir.to_path_buf());
+                self.actions.push(Action::RemoveDir {
+                    path: dir.to_path_buf(),
+                });
+            }
+        }
+    }
+
+    /// Whether the planned removals leave nothing in `dir`. A directory that we
+    /// may not list is not known to be empty.
+    fn will_be_empty(&self, dir: &Path) -> bool {
+        std::fs::read_dir(dir).is_ok_and(|mut entries| {
+            entries.all(|entry| entry.is_ok_and(|e| self.removed.contains(&e.path())))
+        })
     }
 }
 
@@ -321,23 +378,27 @@ fn is_in_stow_dir(path: &Path, stow_dir: &Path) -> bool {
     path.starts_with(stow_dir)
 }
 
-/// Collect unstow actions for a single package.
+/// Add the actions for unstowing `packages` to `plan`, including the removal of
+/// the directories that this leaves empty.
 pub fn plan_unstow(
-    package: &str,
+    packages: &[String],
     config: &Config,
     patterns: &Patterns,
-) -> Result<Vec<Action>, StowError> {
-    let package_dir = config.stow_dir.join(package);
-    if !package_dir.is_dir() {
-        return Err(StowError::PackageNotFound(package.to_string()));
-    }
-    // Canonicalize so symlink resolution works correctly on platforms where
-    // temp/home dirs involve symlinks (e.g. /var → /private/var on macOS).
-    let package_dir = std::fs::canonicalize(&package_dir).unwrap_or(package_dir);
+    plan: &mut StowPlan,
+) -> Result<(), StowError> {
     let target_dir = std::fs::canonicalize(&config.target_dir).unwrap_or(config.target_dir.clone());
-    let mut actions = Vec::new();
-    plan_unstow_dir(&package_dir, &target_dir, config, patterns, &mut actions)?;
-    Ok(actions)
+    for package in packages {
+        let package_dir = config.stow_dir.join(package);
+        if !package_dir.is_dir() {
+            return Err(StowError::PackageNotFound(package.to_string()));
+        }
+        // Canonicalize so symlink resolution works correctly on platforms where
+        // temp/home dirs involve symlinks (e.g. /var → /private/var on macOS).
+        let package_dir = std::fs::canonicalize(&package_dir).unwrap_or(package_dir);
+        plan_unstow_dir(&package_dir, &target_dir, config, patterns, plan)?;
+    }
+    plan.remove_emptied_dirs(&target_dir);
+    Ok(())
 }
 
 fn plan_unstow_dir(
@@ -345,7 +406,7 @@ fn plan_unstow_dir(
     dst_dir: &Path,
     config: &Config,
     patterns: &Patterns,
-    actions: &mut Vec<Action>,
+    plan: &mut StowPlan,
 ) -> Result<(), StowError> {
     let Ok(read) = std::fs::read_dir(src_dir) else {
         return Ok(());
@@ -376,13 +437,11 @@ fn plan_unstow_dir(
                         std::fs::canonicalize(&src_path).unwrap_or_else(|_| src_path.clone());
                     let abs_tgt = std::fs::canonicalize(&abs_tgt).unwrap_or(abs_tgt);
                     if pkg_abs == abs_tgt {
-                        actions.push(Action::RemoveSymlink { path: dst_path });
+                        plan.unlink(dst_path);
                     }
                 }
             } else if dst_path.is_dir() && !is_symlink(&dst_path) {
-                plan_unstow_dir(&src_path, &dst_path, config, patterns, actions)?;
-                // If dst_path will be empty after removals, schedule dir removal
-                // (handled during execution)
+                plan_unstow_dir(&src_path, &dst_path, config, patterns, plan)?;
             }
         } else if is_symlink(&dst_path) && is_stow_symlink(&dst_path, &config.stow_dir) {
             // Check it points to this package's file
@@ -395,7 +454,7 @@ fn plan_unstow_dir(
                 let src_abs = std::fs::canonicalize(&src_path).unwrap_or_else(|_| src_path.clone());
                 let abs_tgt = std::fs::canonicalize(&abs_tgt).unwrap_or(abs_tgt);
                 if src_abs == abs_tgt {
-                    actions.push(Action::RemoveSymlink { path: dst_path });
+                    plan.unlink(dst_path);
                 }
             }
         }
@@ -431,6 +490,12 @@ pub fn execute_actions(actions: &[Action], config: &Config) -> Result<(), StowEr
                 if is_symlink(path) {
                     remove_symlink(path)?;
                 }
+            }
+            Action::RemoveDir { path } => {
+                std::fs::remove_dir(path).map_err(|e| StowError::Io {
+                    path: path.clone(),
+                    source: e,
+                })?;
             }
             Action::Adopt {
                 target,
@@ -526,37 +591,6 @@ fn remove_file(path: &Path) -> Result<(), StowError> {
         path: path.to_path_buf(),
         source,
     })
-}
-
-/// Remove the directories under `target_dir` that were left empty by removing
-/// the links in `actions`. Never removes `target_dir` itself.
-pub fn cleanup_empty_dirs(actions: &[Action], target_dir: &Path) -> Result<(), StowError> {
-    // Planned paths are based on the canonical target directory.
-    let target_dir = std::fs::canonicalize(target_dir).unwrap_or_else(|_| target_dir.to_path_buf());
-
-    for action in actions {
-        let Action::RemoveSymlink { path } = action else {
-            continue;
-        };
-        let parents = path
-            .ancestors()
-            .skip(1)
-            .take_while(|dir| dir.starts_with(&target_dir) && *dir != target_dir);
-
-        for dir in parents {
-            // Reading fails if the directory went away with an earlier link, or
-            // if we may not list it. Neither leaves anything to clean up here.
-            let is_empty = std::fs::read_dir(dir).is_ok_and(|mut d| d.next().is_none());
-            if !is_empty {
-                break;
-            }
-            std::fs::remove_dir(dir).map_err(|e| StowError::Io {
-                path: dir.to_path_buf(),
-                source: e,
-            })?;
-        }
-    }
-    Ok(())
 }
 
 #[cfg(test)]

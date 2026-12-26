@@ -5,12 +5,13 @@ pub mod stow;
 pub mod symlink;
 
 use std::path::PathBuf;
+use std::slice;
 
 use thiserror::Error;
 
 use conflict::ConflictSet;
 use ignore::Patterns;
-use stow::{StowPlan, cleanup_empty_dirs, execute_actions, plan_stow, plan_unstow};
+use stow::{StowPlan, execute_actions, plan_stow, plan_unstow};
 
 /// The operation to perform.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -53,76 +54,76 @@ pub enum StowError {
 /// Run the stow operation for the given packages.
 pub fn run(config: &Config, packages: &[String], patterns: &Patterns) -> Result<(), StowError> {
     match config.operation {
-        Operation::Stow => do_stow(config, packages, patterns),
-        Operation::Unstow => do_unstow(config, packages, patterns),
+        Operation::Stow if config.dry_run => run_plan(config, &[], packages, patterns),
+        Operation::Stow => stow_in_turn(config, packages, patterns),
+        Operation::Unstow => run_plan(config, packages, &[], patterns),
+        Operation::Restow if config.dry_run => run_plan(config, packages, packages, patterns),
         Operation::Restow => {
-            do_unstow(config, packages, patterns)?;
-            do_stow(config, packages, patterns)
+            // Find conflicts before unstowing, as they would leave the packages
+            // without their links.
+            let (_, conflicts) = make_plan(config, packages, packages, patterns)?;
+            if !conflicts.is_empty() {
+                return Err(StowError::Conflicts(conflicts));
+            }
+            run_plan(config, packages, &[], patterns)?;
+            stow_in_turn(config, packages, patterns)
         }
     }
 }
 
-fn do_stow(config: &Config, packages: &[String], patterns: &Patterns) -> Result<(), StowError> {
+/// Stow the packages one at a time, so that each package's planning sees the
+/// real filesystem state updated by the previous package's execution. A plan for
+/// all of them compares paths exactly, so where the filesystem ignores case, it
+/// takes `Bin` in one package and `bin` in another for two paths.
+fn stow_in_turn(
+    config: &Config,
+    packages: &[String],
+    patterns: &Patterns,
+) -> Result<(), StowError> {
+    packages
+        .iter()
+        .try_for_each(|pkg| run_plan(config, &[], slice::from_ref(pkg), patterns))
+}
+
+/// Plan unstowing the packages in `unstow`, then stowing those in `stow`.
+fn make_plan(
+    config: &Config,
+    unstow: &[String],
+    stow: &[String],
+    patterns: &Patterns,
+) -> Result<(StowPlan, ConflictSet), StowError> {
+    let mut plan = StowPlan::default();
+    let mut conflicts = ConflictSet::default();
+    plan_unstow(unstow, config, patterns, &mut plan)?;
+    for pkg in stow {
+        plan_stow(pkg, config, patterns, &mut conflicts, &mut plan)?;
+    }
+    Ok((plan, conflicts))
+}
+
+/// Make a plan and execute it, or print it in a dry run. A conflict leaves the
+/// target as it was.
+fn run_plan(
+    config: &Config,
+    unstow: &[String],
+    stow: &[String],
+    patterns: &Patterns,
+) -> Result<(), StowError> {
+    let (plan, conflicts) = make_plan(config, unstow, stow, patterns)?;
+
+    if config.verbose >= 2 {
+        for a in &plan.actions {
+            eprintln!("[bestow] planned: {a}");
+        }
+    }
+    if !conflicts.is_empty() {
+        return Err(StowError::Conflicts(conflicts));
+    }
     if config.dry_run {
-        // Nothing is executed, so the packages share one plan, which keeps
-        // track of what the earlier ones would have changed.
-        let mut plan = StowPlan::default();
-        let mut conflicts = ConflictSet::default();
-        for pkg in packages {
-            plan_stow(pkg, config, patterns, &mut conflicts, &mut plan)?;
-        }
-        if !conflicts.is_empty() {
-            return Err(StowError::Conflicts(conflicts));
-        }
         for a in &plan.actions {
             println!("[dry-run] {a}");
         }
         return Ok(());
     }
-
-    // Process packages sequentially so each package's planning sees the real
-    // filesystem state updated by the previous package's execution.
-    for pkg in packages {
-        let mut conflicts = ConflictSet::default();
-        let mut plan = StowPlan::default();
-        plan_stow(pkg, config, patterns, &mut conflicts, &mut plan)?;
-        if config.verbose >= 2 {
-            for a in &plan.actions {
-                eprintln!("[bestow] planned: {a}");
-            }
-        }
-        if !conflicts.is_empty() {
-            return Err(StowError::Conflicts(conflicts));
-        }
-        execute_actions(&plan.actions, config)?;
-    }
-    Ok(())
-}
-
-fn do_unstow(config: &Config, packages: &[String], patterns: &Patterns) -> Result<(), StowError> {
-    let mut all_actions = Vec::new();
-
-    for pkg in packages {
-        let actions = plan_unstow(pkg, config, patterns)?;
-        if config.verbose >= 2 {
-            for a in &actions {
-                eprintln!("[bestow] planned: {a}");
-            }
-        }
-        all_actions.extend(actions);
-    }
-
-    if config.dry_run {
-        for a in &all_actions {
-            println!("[dry-run] {a}");
-        }
-        return Ok(());
-    }
-
-    execute_actions(&all_actions, config)?;
-
-    // Clean up empty dirs left behind
-    cleanup_empty_dirs(&all_actions, &config.target_dir)?;
-
-    Ok(())
+    execute_actions(&plan.actions, config)
 }

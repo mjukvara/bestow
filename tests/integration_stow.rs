@@ -236,9 +236,9 @@ fn test_dry_run_no_changes() {
     assert!(!target_dir.join("file.txt").exists());
 }
 
-/// Stow `packages` with a dry run and then for real, and return the actions that
-/// each printed.
-fn dry_and_real_actions(stow_dir: &Path, target_dir: &Path, packages: &[&str]) -> [Vec<String>; 2] {
+/// Run bestow with `args` as a dry run and then for real, and return the actions
+/// that each printed.
+fn dry_and_real_actions(stow_dir: &Path, target_dir: &Path, args: &[&str]) -> [Vec<String>; 2] {
     let run_bestow = |flag: &str| {
         let output = Command::new(env!("CARGO_BIN_EXE_bestow"))
             .arg("-d")
@@ -246,7 +246,7 @@ fn dry_and_real_actions(stow_dir: &Path, target_dir: &Path, packages: &[&str]) -
             .arg("-t")
             .arg(target_dir)
             .arg(flag)
-            .args(packages)
+            .args(args)
             .output()
             .unwrap();
         assert!(output.status.success(), "{output:?}");
@@ -345,6 +345,135 @@ fn test_dry_run_reports_foreign_link_in_unfolded_directory() {
         let error = run(&config, &packages, &patterns).unwrap_err();
         assert!(matches!(error, StowError::Conflicts(_)), "{error}");
     }
+}
+
+/// The links under `dir`, with what each points to.
+fn list_links(dir: &Path) -> Vec<(PathBuf, PathBuf)> {
+    let paths = list_tree(dir).into_iter();
+    paths
+        .filter_map(|path| fs::read_link(&path).ok().map(|to| (path, to)))
+        .collect()
+}
+
+#[test]
+fn test_restow_with_conflict_changes_nothing() {
+    let tmp = TempDir::new().unwrap();
+    let stow_dir = tmp.path().join("stow");
+    let target_dir = tmp.path().join("target");
+    fs::create_dir_all(target_dir.join("dir")).unwrap();
+    write_file(&stow_dir.join("pkgA/a"), "a");
+    write_file(&stow_dir.join("pkgA/dir/a"), "a");
+    write_file(&stow_dir.join("pkgB/b"), "b");
+    let packages = ["pkgA".to_string(), "pkgB".to_string()];
+    let mut config = make_config(&stow_dir, &target_dir, Operation::Stow);
+    run(&config, &packages, &empty_patterns()).unwrap();
+
+    write_file(&stow_dir.join("pkgB/new"), "package");
+    write_file(&target_dir.join("new"), "target");
+    let tree = list_tree(&target_dir);
+    let links = list_links(&target_dir);
+    assert_eq!(links.len(), 3);
+
+    config.operation = Operation::Restow;
+    let error = run(&config, &packages, &empty_patterns()).unwrap_err();
+
+    assert!(matches!(error, StowError::Conflicts(_)), "{error}");
+    assert_eq!(list_tree(&target_dir), tree);
+    assert_eq!(list_links(&target_dir), links);
+    let new = fs::read_to_string(target_dir.join("new")).unwrap();
+    assert_eq!(new, "target");
+}
+
+/// Unstowing empties the shared directories, so they are folded and unfolded
+/// again. `kept` holds a file of the user's, and is not.
+#[test]
+fn test_restow_shared_directories() {
+    let tmp = TempDir::new().unwrap();
+    let stow_dir = tmp.path().join("stow");
+    let target_dir = tmp.path().join("target");
+    write_file(&target_dir.join("kept/file"), "file");
+    for (package, file) in [("pkgA", "one"), ("pkgB", "two")] {
+        for dir in ["a/b", "a/c", "kept"] {
+            write_file(&stow_dir.join(package).join(dir).join(file), file);
+        }
+    }
+    let config = make_config(&stow_dir, &target_dir, Operation::Stow);
+    let packages = ["pkgA".to_string(), "pkgB".to_string()];
+    run(&config, &packages, &empty_patterns()).unwrap();
+    let tree = list_tree(&target_dir);
+    let links = list_links(&target_dir);
+
+    let [dry, real] = dry_and_real_actions(&stow_dir, &target_dir, &["-R", "pkgA", "pkgB"]);
+
+    assert_eq!(dry, real);
+    let count = |action: &str| dry.iter().filter(|a| a.starts_with(action)).count();
+    assert_eq!(count("remove symlink "), links.len());
+    assert_eq!(count("rmdir "), 3);
+    assert!(count("symlink ") > 0);
+    assert_eq!(list_tree(&target_dir), tree);
+    assert_eq!(list_links(&target_dir), links);
+}
+
+/// A directory that the restow empties is folded, as when stowing afresh.
+#[test]
+fn test_restow_folds_emptied_directory() {
+    let tmp = TempDir::new().unwrap();
+    let stow_dir = tmp.path().join("stow");
+    let target_dir = tmp.path().join("target");
+    fs::create_dir_all(target_dir.join("a/b")).unwrap();
+    write_file(&stow_dir.join("pkg/a/b/file"), "file");
+    let config = make_config(&stow_dir, &target_dir, Operation::Stow);
+    run(&config, &["pkg".to_string()], &empty_patterns()).unwrap();
+    assert!(is_symlink(&target_dir.join("a/b/file")));
+
+    let [dry, real] = dry_and_real_actions(&stow_dir, &target_dir, &["-R", "pkg"]);
+
+    assert_eq!(dry, real);
+    assert!(is_symlink(&target_dir.join("a")));
+    let file = fs::read_to_string(target_dir.join("a/b/file")).unwrap();
+    assert_eq!(file, "file");
+}
+
+/// Restow two packages with a directory whose name differs only in case, where the
+/// filesystem ignores case, with only `stowed` stowed before.
+fn check_restow_directories_differing_in_case(stowed: &[String]) {
+    let tmp = TempDir::new().unwrap();
+    let stow_dir = tmp.path().join("stow");
+    let target_dir = tmp.path().join("target");
+    fs::create_dir_all(target_dir.join("Bin")).unwrap();
+    if !target_dir.join("bin").exists() {
+        // The filesystem tells the two apart.
+        return;
+    }
+    write_file(&stow_dir.join("pkgA/Bin/one"), "one");
+    write_file(&stow_dir.join("pkgB/bin/two"), "two");
+    let packages_tree = list_tree(&stow_dir);
+    let mut config = make_config(&stow_dir, &target_dir, Operation::Stow);
+    run(&config, stowed, &empty_patterns()).unwrap();
+    if stowed.is_empty() {
+        fs::remove_dir(target_dir.join("Bin")).unwrap();
+    }
+
+    config.operation = Operation::Restow;
+    let packages = ["pkgA".to_string(), "pkgB".to_string()];
+    run(&config, &packages, &empty_patterns()).unwrap();
+
+    assert_eq!(list_tree(&stow_dir), packages_tree);
+    for file in ["one", "two"] {
+        let path = target_dir.join("bin").join(file);
+        assert!(is_symlink(&path));
+        assert_eq!(fs::read_to_string(&path).unwrap(), file);
+    }
+}
+
+#[test]
+fn test_restow_directories_differing_in_case() {
+    check_restow_directories_differing_in_case(&["pkgA".to_string()]);
+}
+
+#[test]
+fn test_restow_unstowed_directories_differing_in_case() {
+    check_restow_directories_differing_in_case(&[]);
 }
 
 #[test]
