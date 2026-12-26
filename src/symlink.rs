@@ -70,23 +70,28 @@ pub fn is_symlink(path: &Path) -> bool {
         .unwrap_or(false)
 }
 
-/// Returns true if `path` is a symlink whose target is inside `stow_dir`.
-pub fn is_stow_symlink(path: &Path, stow_dir: &Path) -> bool {
-    if !is_symlink(path) {
-        return false;
+/// Returns where the symlink at `path` leads.
+///
+/// A link into `stow_dir` is followed only that far, even if it names another
+/// symlink there, as that one is part of a package. Any other link is fully
+/// resolved.
+pub fn link_destination(path: &Path, stow_dir: &Path) -> Result<PathBuf, StowError> {
+    // Joining an absolute link target replaces the parent.
+    let named = path
+        .parent()
+        .unwrap_or(Path::new("."))
+        .join(read_link_target(path)?);
+
+    if let (Some(parent), Some(name)) = (named.parent(), named.file_name()) {
+        let in_real_dir = canonical(parent).join(name);
+        if in_real_dir.starts_with(canonical(stow_dir)) {
+            return Ok(in_real_dir);
+        }
     }
-    let Ok(target) = read_link_target(path) else {
-        return false;
-    };
-    // Resolve relative symlinks relative to the symlink's parent dir.
-    let resolved = if target.is_absolute() {
-        target
-    } else {
-        let parent = path.parent().unwrap_or(Path::new("."));
-        parent.join(&target)
-    };
-    // Canonicalize to resolve `..` components.
-    let resolved = std::fs::canonicalize(&resolved).unwrap_or(resolved);
-    let stow_dir = std::fs::canonicalize(stow_dir).unwrap_or(stow_dir.to_path_buf());
-    resolved.starts_with(&stow_dir)
+    Ok(canonical(&named))
+}
+
+/// Resolve all symlinks in `path`, or return it as it is if it does not exist.
+pub fn canonical(path: &Path) -> PathBuf {
+    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
 }

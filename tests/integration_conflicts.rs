@@ -196,6 +196,28 @@ fn test_adopt_replaces_symlink_in_package() {
     assert_eq!(fs::read_to_string(&linked_file).unwrap(), "elsewhere");
 }
 
+/// The second time, the link that the first one plans is the package's own.
+#[cfg(unix)]
+#[test]
+fn test_adopt_into_symlink_of_package_named_twice() {
+    let tmp = TempDir::new().unwrap();
+    let config = adopt_config(&tmp);
+    let package_file = config.stow_dir.join("pkg/link");
+    let target_file = config.target_dir.join("link");
+    write_file(&config.stow_dir.join("pkg/file"), "package version");
+    std::os::unix::fs::symlink("file", &package_file).unwrap();
+    write_file(&target_file, "existing version");
+
+    let packages = ["pkg".to_string(), "pkg".to_string()];
+    run(&config, &packages, &empty_patterns()).unwrap();
+
+    assert!(is_symlink(&target_file));
+    assert_eq!(
+        fs::read_to_string(&package_file).unwrap(),
+        "existing version"
+    );
+}
+
 #[test]
 fn test_conflict_multiple_reported_at_once() {
     let tmp = TempDir::new().unwrap();
@@ -407,6 +429,21 @@ fn test_override_reports_regular_file() {
         fs::read_to_string(&target_file).unwrap(),
         "existing version"
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn test_override_replaces_link_to_file_gone_from_package() {
+    let tmp = TempDir::new().unwrap();
+    let config = stow_config(&tmp);
+    let target_file = config.target_dir.join("file.txt");
+    fs::create_dir_all(config.stow_dir.join("pkgA")).unwrap();
+    std::os::unix::fs::symlink("../stow/pkgA/file.txt", &target_file).unwrap();
+    write_file(&config.stow_dir.join("pkgB/file.txt"), "from pkgB");
+
+    run(&config, &["pkgB".to_string()], &override_patterns("file")).unwrap();
+
+    assert_eq!(fs::read_to_string(&target_file).unwrap(), "from pkgB");
 }
 
 #[cfg(unix)]

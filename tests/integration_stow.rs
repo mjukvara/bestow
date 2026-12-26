@@ -339,11 +339,11 @@ fn test_dry_run_reports_conflict_between_packages() {
     assert!(list_tree(&target_dir).is_empty());
 }
 
-/// A link that leads out of the stow directory only counts as a package's while
-/// its directory is being unfolded, not for the packages after that.
+/// A link in a package belongs to it wherever it leads, also after its directory
+/// was unfolded.
 #[cfg(unix)]
 #[test]
-fn test_dry_run_reports_foreign_link_in_unfolded_directory() {
+fn test_override_replaces_link_leading_out_of_stow_dir() {
     let tmp = TempDir::new().unwrap();
     let stow_dir = tmp.path().join("stow");
     let target_dir = tmp.path().join("target");
@@ -355,14 +355,149 @@ fn test_dry_run_reports_foreign_link_in_unfolded_directory() {
     write_file(&stow_dir.join("pkgB/bin/two"), "two");
     write_file(&stow_dir.join("pkgC/bin/tool"), "tool");
 
-    let patterns = Patterns::new(&[], &[], &["tool".to_string()]).unwrap();
-    let packages = ["pkgA", "pkgB", "pkgC"].map(String::from);
-    let mut config = make_config(&stow_dir, &target_dir, Operation::Stow);
-    for dry_run in [true, false] {
-        config.dry_run = dry_run;
-        let error = run(&config, &packages, &patterns).unwrap_err();
-        assert!(matches!(error, StowError::Conflicts(_)), "{error}");
+    let args = ["--override", "tool", "pkgA", "pkgB", "pkgC"];
+    let [planned, executed] = dry_and_real_actions(&stow_dir, &target_dir, &args);
+
+    assert_eq!(planned, executed);
+    let tool = fs::read_to_string(target_dir.join("bin/tool")).unwrap();
+    assert_eq!(tool, "tool");
+    assert_eq!(fs::read_to_string(&outside).unwrap(), "outside");
+}
+
+/// Links in a package may lead out of the stow directory, or nowhere.
+#[cfg(unix)]
+#[test]
+fn test_stow_twice_and_unstow_package_with_outside_links() {
+    let tmp = TempDir::new().unwrap();
+    let stow_dir = tmp.path().join("stow");
+    let target_dir = tmp.path().join("target");
+    fs::create_dir_all(&target_dir).unwrap();
+    write_file(&tmp.path().join("outside/file"), "outside");
+    let package_dir = stow_dir.join("pkg");
+    fs::create_dir_all(&package_dir).unwrap();
+    for (name, to) in [
+        ("file", "../../outside/file"),
+        ("dir", "../../outside"),
+        ("dangling", "../../missing"),
+    ] {
+        std::os::unix::fs::symlink(to, package_dir.join(name)).unwrap();
     }
+    let packages = ["pkg".to_string()];
+    let run_operation = |operation| {
+        let config = make_config(&stow_dir, &target_dir, operation);
+        run(&config, &packages, &empty_patterns()).unwrap();
+        list_links(&target_dir)
+    };
+
+    let links = run_operation(Operation::Stow);
+    assert_eq!(links.len(), 3);
+    for (path, to) in &links {
+        let name = path.file_name().unwrap();
+        assert_eq!(to, &Path::new("../stow/pkg").join(name));
+    }
+
+    assert_eq!(run_operation(Operation::Stow), links);
+    assert_eq!(run_operation(Operation::Restow), links);
+    assert_eq!(run_operation(Operation::Unstow), []);
+    assert!(tmp.path().join("outside/file").exists());
+}
+
+/// Links used to be made to what a link in a package resolves to.
+#[cfg(unix)]
+#[test]
+fn test_links_to_resolved_path_in_stow_dir_are_recognised() {
+    let tmp = TempDir::new().unwrap();
+    let stow_dir = tmp.path().join("stow");
+    let target_dir = tmp.path().join("target");
+    fs::create_dir_all(&target_dir).unwrap();
+    write_file(&stow_dir.join("shared/real"), "real");
+    fs::create_dir_all(stow_dir.join("pkg")).unwrap();
+    std::os::unix::fs::symlink("../shared/real", stow_dir.join("pkg/link")).unwrap();
+    std::os::unix::fs::symlink("../stow/shared/real", target_dir.join("link")).unwrap();
+    let links = list_links(&target_dir);
+    let packages = ["pkg".to_string()];
+
+    let config = make_config(&stow_dir, &target_dir, Operation::Stow);
+    run(&config, &packages, &empty_patterns()).unwrap();
+    assert_eq!(list_links(&target_dir), links);
+
+    let config = make_config(&stow_dir, &target_dir, Operation::Unstow);
+    run(&config, &packages, &empty_patterns()).unwrap();
+    assert_eq!(list_links(&target_dir), []);
+}
+
+/// A link that names a symlink in one package is not the other package's, even
+/// if that symlink leads to its file.
+#[cfg(unix)]
+#[test]
+fn test_unstow_keeps_link_to_symlink_in_other_package() {
+    let tmp = TempDir::new().unwrap();
+    let stow_dir = tmp.path().join("stow");
+    let target_dir = tmp.path().join("target");
+    fs::create_dir_all(&target_dir).unwrap();
+    write_file(&stow_dir.join("pkgB/file"), "file");
+    fs::create_dir_all(stow_dir.join("pkgA")).unwrap();
+    std::os::unix::fs::symlink("../pkgB/file", stow_dir.join("pkgA/file")).unwrap();
+    let config = make_config(&stow_dir, &target_dir, Operation::Stow);
+    run(&config, &["pkgA".to_string()], &empty_patterns()).unwrap();
+    let links = list_links(&target_dir);
+    assert_eq!(links.len(), 1);
+
+    let config = make_config(&stow_dir, &target_dir, Operation::Unstow);
+    run(&config, &["pkgB".to_string()], &empty_patterns()).unwrap();
+    assert_eq!(list_links(&target_dir), links);
+
+    run(&config, &["pkgA".to_string()], &empty_patterns()).unwrap();
+    assert_eq!(list_links(&target_dir), []);
+}
+
+/// The other package's directory is not in the stow directory, so nothing in it
+/// can be linked as that package's.
+#[cfg(unix)]
+#[test]
+fn test_link_to_outside_directory_is_not_unfolded() {
+    let tmp = TempDir::new().unwrap();
+    let stow_dir = tmp.path().join("stow");
+    let target_dir = tmp.path().join("target");
+    fs::create_dir_all(&target_dir).unwrap();
+    write_file(&tmp.path().join("outside/one"), "one");
+    fs::create_dir_all(stow_dir.join("pkgA")).unwrap();
+    std::os::unix::fs::symlink("../../outside", stow_dir.join("pkgA/dir")).unwrap();
+    write_file(&stow_dir.join("pkgB/dir/two"), "two");
+    let config = make_config(&stow_dir, &target_dir, Operation::Stow);
+    run(&config, &["pkgA".to_string()], &empty_patterns()).unwrap();
+    let links = list_links(&target_dir);
+
+    let error = run(&config, &["pkgB".to_string()], &empty_patterns()).unwrap_err();
+
+    assert!(matches!(error, StowError::Conflicts(_)), "{error}");
+    assert_eq!(list_links(&target_dir), links);
+}
+
+/// Leading to the same file outside the stow directory does not make one
+/// package's link the other's.
+#[cfg(unix)]
+#[test]
+fn test_packages_with_links_to_same_outside_file_conflict() {
+    let tmp = TempDir::new().unwrap();
+    let stow_dir = tmp.path().join("stow");
+    let target_dir = tmp.path().join("target");
+    fs::create_dir_all(&target_dir).unwrap();
+    write_file(&tmp.path().join("outside"), "outside");
+    for package in ["pkgA", "pkgB"] {
+        fs::create_dir_all(stow_dir.join(package)).unwrap();
+        std::os::unix::fs::symlink("../../outside", stow_dir.join(package).join("file")).unwrap();
+    }
+    let config = make_config(&stow_dir, &target_dir, Operation::Stow);
+    run(&config, &["pkgA".to_string()], &empty_patterns()).unwrap();
+    let links = list_links(&target_dir);
+
+    let error = run(&config, &["pkgB".to_string()], &empty_patterns()).unwrap_err();
+    assert!(matches!(error, StowError::Conflicts(_)), "{error}");
+
+    let config = make_config(&stow_dir, &target_dir, Operation::Unstow);
+    run(&config, &["pkgB".to_string()], &empty_patterns()).unwrap();
+    assert_eq!(list_links(&target_dir), links);
 }
 
 /// The links under `dir`, with what each points to.
