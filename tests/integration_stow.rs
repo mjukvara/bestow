@@ -355,6 +355,50 @@ fn list_links(dir: &Path) -> Vec<(PathBuf, PathBuf)> {
         .collect()
 }
 
+/// The first package is stowed without a conflict of its own, and unfolds a
+/// directory of one stowed before.
+#[test]
+fn test_stow_with_conflict_in_later_package_changes_nothing() {
+    let tmp = TempDir::new().unwrap();
+    let stow_dir = tmp.path().join("stow");
+    let target_dir = tmp.path().join("target");
+    write_file(&stow_dir.join("stowed/dir/a"), "a");
+    write_file(&stow_dir.join("pkgA/dir/b"), "b");
+    write_file(&stow_dir.join("pkgA/file"), "file");
+    write_file(&stow_dir.join("pkgB/new"), "package");
+    write_file(&target_dir.join("new"), "target");
+    let config = make_config(&stow_dir, &target_dir, Operation::Stow);
+    run(&config, &["stowed".to_string()], &empty_patterns()).unwrap();
+    let tree = list_tree(&target_dir);
+    let links = list_links(&target_dir);
+    assert_eq!(links.len(), 1);
+
+    let packages = ["pkgA".to_string(), "pkgB".to_string()];
+    let error = run(&config, &packages, &empty_patterns()).unwrap_err();
+
+    assert!(matches!(error, StowError::Conflicts(_)), "{error}");
+    assert_eq!(list_tree(&target_dir), tree);
+    assert_eq!(list_links(&target_dir), links);
+    let new = fs::read_to_string(target_dir.join("new")).unwrap();
+    assert_eq!(new, "target");
+}
+
+#[test]
+fn test_stow_with_missing_later_package_changes_nothing() {
+    let tmp = TempDir::new().unwrap();
+    let stow_dir = tmp.path().join("stow");
+    let target_dir = tmp.path().join("target");
+    fs::create_dir_all(&target_dir).unwrap();
+    write_file(&stow_dir.join("pkg/file"), "file");
+
+    let config = make_config(&stow_dir, &target_dir, Operation::Stow);
+    let packages = ["pkg".to_string(), "missing".to_string()];
+    let error = run(&config, &packages, &empty_patterns()).unwrap_err();
+
+    assert!(matches!(error, StowError::PackageNotFound(_)), "{error}");
+    assert!(list_tree(&target_dir).is_empty());
+}
+
 #[test]
 fn test_restow_with_conflict_changes_nothing() {
     let tmp = TempDir::new().unwrap();
@@ -434,9 +478,9 @@ fn test_restow_folds_emptied_directory() {
     assert_eq!(file, "file");
 }
 
-/// Restow two packages with a directory whose name differs only in case, where the
-/// filesystem ignores case, with only `stowed` stowed before.
-fn check_restow_directories_differing_in_case(stowed: &[String]) {
+/// Stow or restow two packages with a directory whose name differs only in case,
+/// where the filesystem ignores case, with only `stowed` stowed before.
+fn check_directories_differing_in_case(operation: Operation, stowed: &[String]) {
     let tmp = TempDir::new().unwrap();
     let stow_dir = tmp.path().join("stow");
     let target_dir = tmp.path().join("target");
@@ -454,7 +498,7 @@ fn check_restow_directories_differing_in_case(stowed: &[String]) {
         fs::remove_dir(target_dir.join("Bin")).unwrap();
     }
 
-    config.operation = Operation::Restow;
+    config.operation = operation;
     let packages = ["pkgA".to_string(), "pkgB".to_string()];
     run(&config, &packages, &empty_patterns()).unwrap();
 
@@ -467,13 +511,23 @@ fn check_restow_directories_differing_in_case(stowed: &[String]) {
 }
 
 #[test]
+fn test_stow_directories_differing_in_case() {
+    check_directories_differing_in_case(Operation::Stow, &["pkgA".to_string()]);
+}
+
+#[test]
+fn test_stow_unstowed_directories_differing_in_case() {
+    check_directories_differing_in_case(Operation::Stow, &[]);
+}
+
+#[test]
 fn test_restow_directories_differing_in_case() {
-    check_restow_directories_differing_in_case(&["pkgA".to_string()]);
+    check_directories_differing_in_case(Operation::Restow, &["pkgA".to_string()]);
 }
 
 #[test]
 fn test_restow_unstowed_directories_differing_in_case() {
-    check_restow_directories_differing_in_case(&[]);
+    check_directories_differing_in_case(Operation::Restow, &[]);
 }
 
 #[test]

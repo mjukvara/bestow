@@ -53,22 +53,23 @@ pub enum StowError {
 
 /// Run the stow operation for the given packages.
 pub fn run(config: &Config, packages: &[String], patterns: &Patterns) -> Result<(), StowError> {
-    match config.operation {
-        Operation::Stow if config.dry_run => run_plan(config, &[], packages, patterns),
-        Operation::Stow => stow_in_turn(config, packages, patterns),
-        Operation::Unstow => run_plan(config, packages, &[], patterns),
-        Operation::Restow if config.dry_run => run_plan(config, packages, packages, patterns),
-        Operation::Restow => {
-            // Find conflicts before unstowing, as they would leave the packages
-            // without their links.
-            let (_, conflicts) = make_plan(config, packages, packages, patterns)?;
-            if !conflicts.is_empty() {
-                return Err(StowError::Conflicts(conflicts));
-            }
-            run_plan(config, packages, &[], patterns)?;
-            stow_in_turn(config, packages, patterns)
-        }
+    let (unstow, stow) = match config.operation {
+        Operation::Stow => (&[][..], packages),
+        Operation::Unstow => (packages, &[][..]),
+        Operation::Restow => (packages, packages),
+    };
+    if config.dry_run || stow.is_empty() {
+        return run_plan(config, unstow, stow, patterns);
     }
+
+    // Find conflicts before changing anything, as they would leave only some of
+    // the packages stowed.
+    let (_, conflicts) = make_plan(config, unstow, stow, patterns)?;
+    if !conflicts.is_empty() {
+        return Err(StowError::Conflicts(conflicts));
+    }
+    run_plan(config, unstow, &[], patterns)?;
+    stow_in_turn(config, stow, patterns)
 }
 
 /// Stow the packages one at a time, so that each package's planning sees the
