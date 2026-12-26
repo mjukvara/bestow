@@ -5,7 +5,7 @@ use crate::{
     Config, StowError,
     conflict::{ConflictKind, ConflictSet},
     ignore::Patterns,
-    symlink::{create_symlink, is_stow_symlink, is_symlink, read_link_target},
+    symlink::{create_symlink, is_stow_symlink, is_symlink, read_link_target, remove_symlink},
 };
 
 /// Appended to a package file's name for the copy made when adopting a file
@@ -405,7 +405,7 @@ pub fn execute_actions(actions: &[Action], config: &Config) -> Result<(), StowEr
             }
             Action::RemoveSymlink { path } => {
                 if is_symlink(path) {
-                    remove_file(path)?;
+                    remove_symlink(path)?;
                 }
             }
             Action::Adopt {
@@ -426,10 +426,7 @@ pub fn execute_actions(actions: &[Action], config: &Config) -> Result<(), StowEr
                 };
 
                 // Remove the folded symlink
-                std::fs::remove_file(dir).map_err(|e| StowError::Io {
-                    path: dir.clone(),
-                    source: e,
-                })?;
+                remove_symlink(dir)?;
 
                 // Create a real directory
                 std::fs::create_dir(dir).map_err(|e| StowError::Io {

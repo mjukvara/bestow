@@ -15,7 +15,9 @@ pub fn create_symlink(src: &Path, dst: &Path) -> Result<(), StowError> {
     {
         // On Windows, we need to distinguish file vs dir symlinks.
         // Requires Developer Mode or elevated privileges.
-        if src.is_dir() {
+        // A relative `src` is relative to the link, not the working directory.
+        let resolved = dst.parent().unwrap_or(Path::new("")).join(src);
+        if resolved.is_dir() {
             std::os::windows::fs::symlink_dir(src, dst).map_err(|e| StowError::Io {
                 path: dst.to_path_buf(),
                 source: e,
@@ -27,6 +29,30 @@ pub fn create_symlink(src: &Path, dst: &Path) -> Result<(), StowError> {
             })
         }
     }
+}
+
+/// Remove the symlink at `path`, not what it points to.
+pub fn remove_symlink(path: &Path) -> Result<(), StowError> {
+    #[cfg(windows)]
+    let result = {
+        use std::os::windows::fs::FileTypeExt;
+
+        // Windows refuses to delete a directory symlink as a file.
+        path.symlink_metadata().and_then(|metadata| {
+            if metadata.file_type().is_symlink_dir() {
+                std::fs::remove_dir(path)
+            } else {
+                std::fs::remove_file(path)
+            }
+        })
+    };
+    #[cfg(not(windows))]
+    let result = std::fs::remove_file(path);
+
+    result.map_err(|source| StowError::Io {
+        path: path.to_path_buf(),
+        source,
+    })
 }
 
 /// Read the target of a symlink.

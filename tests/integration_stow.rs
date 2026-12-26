@@ -253,3 +253,46 @@ fn test_ignore_pattern() {
     assert!(is_symlink(&target_dir.join("keep.txt")));
     assert!(!target_dir.join("skip.log").exists());
 }
+
+/// The tests do not run from the target directory, so this also checks that the
+/// link's relative target is not looked up from the working directory.
+#[cfg(windows)]
+#[test]
+fn test_folded_directory_is_directory_symlink() {
+    use std::os::windows::fs::FileTypeExt;
+
+    let tmp = TempDir::new().unwrap();
+    let stow_dir = tmp.path().join("stow");
+    let target_dir = tmp.path().join("target");
+    fs::create_dir_all(&target_dir).unwrap();
+    write_file(&stow_dir.join("pkgA/confdir/sub/one"), "one");
+    write_file(&stow_dir.join("pkgA/file"), "file");
+    write_file(&stow_dir.join("pkgB/confdir/two"), "two");
+    let file_type = |path: &str| {
+        let metadata = target_dir.join(path).symlink_metadata().unwrap();
+        metadata.file_type()
+    };
+
+    let mut config = make_config(&stow_dir, &target_dir, Operation::Stow);
+    run(&config, &["pkgA".to_string()], &empty_patterns()).unwrap();
+
+    assert!(file_type("confdir").is_symlink_dir());
+    assert!(file_type("file").is_symlink_file());
+    let one = target_dir.join("confdir/sub/one");
+    assert_eq!(fs::read_to_string(&one).unwrap(), "one");
+
+    // Unfolding replaces the link to the directory.
+    run(&config, &["pkgB".to_string()], &empty_patterns()).unwrap();
+
+    assert!(file_type("confdir").is_dir());
+    assert!(file_type("confdir/sub").is_symlink_dir());
+    assert!(file_type("confdir/two").is_symlink_file());
+    assert_eq!(fs::read_to_string(&one).unwrap(), "one");
+
+    config.operation = Operation::Unstow;
+    let packages = ["pkgA".to_string(), "pkgB".to_string()];
+    run(&config, &packages, &empty_patterns()).unwrap();
+
+    assert_eq!(list_tree(&target_dir), BTreeSet::new());
+    assert!(stow_dir.join("pkgA/confdir/sub/one").exists());
+}
