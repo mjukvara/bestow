@@ -140,6 +140,13 @@ fn plan_stow_dir(
         source: e,
     })?;
 
+    // Only a folded directory about to be unfolded is still a link here. What is
+    // in it belongs to another package, and will be links once it is unfolded.
+    let in_folded_dir = is_symlink(dst_dir);
+    // Further down in a folded directory, `dst_dir` is still inside the other
+    // package after unfolding, so replacing anything in it would change that package.
+    let in_other_package = !in_folded_dir && is_in_stow_dir(dst_dir, &config.stow_dir);
+
     for entry in entries {
         let entry = entry.map_err(|e| StowError::Io {
             path: src_dir.to_path_buf(),
@@ -216,7 +223,7 @@ fn plan_stow_dir(
                 )?;
             } else {
                 // Something else is in the way
-                if !patterns.should_defer(&dst_path) && !patterns.should_override(&dst_path) {
+                if !patterns.should_defer(&dst_path) {
                     conflicts.add(dst_path, ConflictKind::ExistingFile);
                 }
             }
@@ -246,16 +253,8 @@ fn plan_stow_dir(
                         // Already stowed from same package, skip
                     } else if patterns.should_defer(&dst_path) {
                         // defer: skip
-                    } else if patterns.should_override(&dst_path) {
-                        // override: replace
-                        actions.push(Action::RemoveSymlink {
-                            path: dst_path.clone(),
-                        });
-                        let rel = relative_path(&dst_path, &pkg_abs);
-                        actions.push(Action::CreateSymlink {
-                            src: rel,
-                            dst: dst_path,
-                        });
+                    } else if !in_other_package && patterns.should_override(&dst_path) {
+                        plan_replace_link(&src_path, dst_path, actions);
                     } else {
                         conflicts.add(
                             dst_path.clone(),
@@ -266,17 +265,8 @@ fn plan_stow_dir(
                     // Symlink not owned by stow
                     if patterns.should_defer(&dst_path) {
                         // defer
-                    } else if patterns.should_override(&dst_path) {
-                        let src_abs =
-                            std::fs::canonicalize(&src_path).unwrap_or_else(|_| src_path.clone());
-                        let rel = relative_path(&dst_path, &src_abs);
-                        actions.push(Action::RemoveSymlink {
-                            path: dst_path.clone(),
-                        });
-                        actions.push(Action::CreateSymlink {
-                            src: rel,
-                            dst: dst_path,
-                        });
+                    } else if in_folded_dir && patterns.should_override(&dst_path) {
+                        plan_replace_link(&src_path, dst_path, actions);
                     } else {
                         conflicts.add(dst_path, ConflictKind::ExistingFile);
                     }
@@ -300,17 +290,8 @@ fn plan_stow_dir(
                         src: rel,
                         dst: dst_path,
                     });
-                } else if patterns.should_override(&dst_path) {
-                    let src_abs =
-                        std::fs::canonicalize(&src_path).unwrap_or_else(|_| src_path.clone());
-                    let rel = relative_path(&dst_path, &src_abs);
-                    actions.push(Action::RemoveSymlink {
-                        path: dst_path.clone(),
-                    });
-                    actions.push(Action::CreateSymlink {
-                        src: rel,
-                        dst: dst_path,
-                    });
+                } else if in_folded_dir && patterns.should_override(&dst_path) {
+                    plan_replace_link(&src_path, dst_path, actions);
                 } else {
                     conflicts.add(dst_path, ConflictKind::ExistingFile);
                 }
@@ -318,6 +299,19 @@ fn plan_stow_dir(
         }
     }
     Ok(())
+}
+
+/// Plan replacing another package's link at `dst_path` with one to `src_path`.
+fn plan_replace_link(src_path: &Path, dst_path: PathBuf, actions: &mut Vec<Action>) {
+    let src_abs = std::fs::canonicalize(src_path).unwrap_or_else(|_| src_path.to_path_buf());
+    let rel = relative_path(&dst_path, &src_abs);
+    actions.push(Action::RemoveSymlink {
+        path: dst_path.clone(),
+    });
+    actions.push(Action::CreateSymlink {
+        src: rel,
+        dst: dst_path,
+    });
 }
 
 /// Returns true if `path` resolves to somewhere inside `stow_dir`, as it does
@@ -459,16 +453,7 @@ pub fn execute_actions(actions: &[Action], config: &Config) -> Result<(), StowEr
             }
             Action::RemoveSymlink { path } => {
                 if is_symlink(path) {
-                    std::fs::remove_file(path).map_err(|e| StowError::Io {
-                        path: path.clone(),
-                        source: e,
-                    })?;
-                } else if path.is_file() {
-                    // override: remove regular file (will be replaced by symlink)
-                    std::fs::remove_file(path).map_err(|e| StowError::Io {
-                        path: path.clone(),
-                        source: e,
-                    })?;
+                    remove_file(path)?;
                 }
             }
             Action::Adopt {

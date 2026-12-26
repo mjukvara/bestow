@@ -35,7 +35,7 @@ Packages are subdirectories inside the stow directory. By default, bestow stows 
 | `--adopt` | Move existing target files into the package before stowing |
 | `--ignore <REGEX>` | Ignore files matching REGEX pattern (can be repeated) |
 | `--defer <REGEX>` | Skip conflicts with already-stowed packages matching REGEX |
-| `--override <REGEX>` | Force override of conflicts matching REGEX |
+| `--override <REGEX>` | Replace links at paths matching REGEX that other packages own |
 | `-v`, `--verbose` | Verbose output (repeat for more: `-vv`) |
 
 ### Example

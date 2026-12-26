@@ -47,7 +47,7 @@ pub struct Cli {
     #[arg(long, value_name = "REGEX", action = clap::ArgAction::Append)]
     pub defer: Vec<String>,
 
-    /// Force override of conflicts matching REGEX
+    /// Replace links at paths matching REGEX that other packages own
     #[arg(long, value_name = "REGEX", action = clap::ArgAction::Append)]
     pub override_: Vec<String>,
 

@@ -254,3 +254,147 @@ fn test_defer_skips_conflict() {
     // Should not error due to defer
     run(&config, &["pkgB".to_string()], &patterns).unwrap();
 }
+
+fn override_patterns(regex: &str) -> Patterns {
+    Patterns::new(&[], &[], &[regex.to_string()]).unwrap()
+}
+
+/// Create `stow` and `target` directories in `tmp`, and a config for them.
+fn stow_config(tmp: &TempDir) -> Config {
+    Config {
+        adopt: false,
+        ..adopt_config(tmp)
+    }
+}
+
+#[test]
+fn test_override_replaces_link_of_other_package() {
+    let tmp = TempDir::new().unwrap();
+    let config = stow_config(&tmp);
+    let file_a = config.stow_dir.join("pkgA/tool");
+    let target_file = config.target_dir.join("tool");
+    write_file(&file_a, "tool from pkgA");
+    write_file(&config.stow_dir.join("pkgB/tool"), "tool from pkgB");
+    run(&config, &["pkgA".to_string()], &empty_patterns()).unwrap();
+
+    run(&config, &["pkgB".to_string()], &override_patterns("tool")).unwrap();
+
+    assert!(is_symlink(&target_file));
+    assert_eq!(fs::read_to_string(&target_file).unwrap(), "tool from pkgB");
+    assert_eq!(fs::read_to_string(&file_a).unwrap(), "tool from pkgA");
+}
+
+/// The other package's file looks like a regular file in the target, because
+/// only the directory above it is a link.
+#[test]
+fn test_override_replaces_file_in_folded_directory() {
+    let tmp = TempDir::new().unwrap();
+    let config = stow_config(&tmp);
+    let file_a = config.stow_dir.join("pkgA/bin/tool");
+    let target_bin = config.target_dir.join("bin");
+    write_file(&file_a, "tool from pkgA");
+    write_file(&config.stow_dir.join("pkgA/bin/other"), "other");
+    write_file(&config.stow_dir.join("pkgB/bin/tool"), "tool from pkgB");
+    run(&config, &["pkgA".to_string()], &empty_patterns()).unwrap();
+
+    run(&config, &["pkgB".to_string()], &override_patterns("tool")).unwrap();
+
+    assert_eq!(
+        fs::read_to_string(target_bin.join("tool")).unwrap(),
+        "tool from pkgB"
+    );
+    assert_eq!(
+        fs::read_to_string(target_bin.join("other")).unwrap(),
+        "other"
+    );
+    assert_eq!(fs::read_to_string(&file_a).unwrap(), "tool from pkgA");
+}
+
+/// Unfolding `a` leaves `a/b` a link into the other package, so removing
+/// `a/b/tool` would delete that package's file.
+#[test]
+fn test_override_keeps_file_deeper_in_folded_directory() {
+    let tmp = TempDir::new().unwrap();
+    let config = stow_config(&tmp);
+    let file_a = config.stow_dir.join("pkgA/a/b/tool");
+    write_file(&file_a, "tool from pkgA");
+    write_file(&config.stow_dir.join("pkgB/a/b/tool"), "tool from pkgB");
+    run(&config, &["pkgA".to_string()], &empty_patterns()).unwrap();
+
+    let result = run(&config, &["pkgB".to_string()], &override_patterns("tool"));
+
+    assert!(matches!(result, Err(StowError::Conflicts(_))));
+    assert!(!is_symlink(&file_a));
+    assert_eq!(fs::read_to_string(&file_a).unwrap(), "tool from pkgA");
+}
+
+/// Like the above, but the other package's file is itself a link into the stow
+/// directory, so it looks like a link that a package owns in the target.
+#[cfg(unix)]
+#[test]
+fn test_override_keeps_symlink_deeper_in_folded_directory() {
+    let tmp = TempDir::new().unwrap();
+    let config = stow_config(&tmp);
+    let link_a = config.stow_dir.join("pkgA/a/b/tool");
+    write_file(&config.stow_dir.join("pkgA/real"), "tool from pkgA");
+    write_file(&config.stow_dir.join("pkgA/a/b/other"), "other");
+    std::os::unix::fs::symlink("../../real", &link_a).unwrap();
+    write_file(&config.stow_dir.join("pkgB/a/b/tool"), "tool from pkgB");
+    run(&config, &["pkgA".to_string()], &empty_patterns()).unwrap();
+
+    let result = run(&config, &["pkgB".to_string()], &override_patterns("tool"));
+
+    assert!(matches!(result, Err(StowError::Conflicts(_))));
+    assert_eq!(fs::read_link(&link_a).unwrap(), Path::new("../../real"));
+}
+
+#[test]
+fn test_override_reports_regular_file() {
+    let tmp = TempDir::new().unwrap();
+    let config = stow_config(&tmp);
+    let target_file = config.target_dir.join("file.txt");
+    write_file(&config.stow_dir.join("pkg/file.txt"), "package version");
+    write_file(&target_file, "existing version");
+
+    let result = run(&config, &["pkg".to_string()], &override_patterns("file"));
+
+    assert!(matches!(result, Err(StowError::Conflicts(_))));
+    assert!(!is_symlink(&target_file));
+    assert_eq!(
+        fs::read_to_string(&target_file).unwrap(),
+        "existing version"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn test_override_reports_foreign_symlink() {
+    let tmp = TempDir::new().unwrap();
+    let config = stow_config(&tmp);
+    let target_file = config.target_dir.join("file.txt");
+    write_file(&config.stow_dir.join("pkg/file.txt"), "package version");
+    write_file(&tmp.path().join("elsewhere.txt"), "elsewhere");
+    std::os::unix::fs::symlink("../elsewhere.txt", &target_file).unwrap();
+
+    let result = run(&config, &["pkg".to_string()], &override_patterns("file"));
+
+    assert!(matches!(result, Err(StowError::Conflicts(_))));
+    assert_eq!(fs::read_to_string(&target_file).unwrap(), "elsewhere");
+}
+
+#[test]
+fn test_override_reports_file_blocking_directory() {
+    let tmp = TempDir::new().unwrap();
+    let config = stow_config(&tmp);
+    let target_file = config.target_dir.join("conf");
+    write_file(&config.stow_dir.join("pkg/conf/file.txt"), "package");
+    write_file(&target_file, "existing version");
+
+    let result = run(&config, &["pkg".to_string()], &override_patterns("conf"));
+
+    assert!(matches!(result, Err(StowError::Conflicts(_))));
+    assert_eq!(
+        fs::read_to_string(&target_file).unwrap(),
+        "existing version"
+    );
+}
