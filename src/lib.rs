@@ -10,7 +10,7 @@ use thiserror::Error;
 
 use conflict::ConflictSet;
 use ignore::Patterns;
-use stow::{cleanup_empty_dirs, execute_actions, plan_stow, plan_unstow};
+use stow::{StowPlan, cleanup_empty_dirs, execute_actions, plan_stow, plan_unstow};
 
 /// The operation to perform.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -64,17 +64,17 @@ pub fn run(config: &Config, packages: &[String], patterns: &Patterns) -> Result<
 
 fn do_stow(config: &Config, packages: &[String], patterns: &Patterns) -> Result<(), StowError> {
     if config.dry_run {
-        // In dry-run we just plan all packages and print (no real execution)
-        let mut all_actions = Vec::new();
+        // Nothing is executed, so the packages share one plan, which keeps
+        // track of what the earlier ones would have changed.
+        let mut plan = StowPlan::default();
         let mut conflicts = ConflictSet::default();
         for pkg in packages {
-            let actions = plan_stow(pkg, config, patterns, &mut conflicts)?;
-            all_actions.extend(actions);
+            plan_stow(pkg, config, patterns, &mut conflicts, &mut plan)?;
         }
         if !conflicts.is_empty() {
             return Err(StowError::Conflicts(conflicts));
         }
-        for a in &all_actions {
+        for a in &plan.actions {
             println!("[dry-run] {a}");
         }
         return Ok(());
@@ -84,16 +84,17 @@ fn do_stow(config: &Config, packages: &[String], patterns: &Patterns) -> Result<
     // filesystem state updated by the previous package's execution.
     for pkg in packages {
         let mut conflicts = ConflictSet::default();
-        let actions = plan_stow(pkg, config, patterns, &mut conflicts)?;
+        let mut plan = StowPlan::default();
+        plan_stow(pkg, config, patterns, &mut conflicts, &mut plan)?;
         if config.verbose >= 2 {
-            for a in &actions {
+            for a in &plan.actions {
                 eprintln!("[bestow] planned: {a}");
             }
         }
         if !conflicts.is_empty() {
             return Err(StowError::Conflicts(conflicts));
         }
-        execute_actions(&actions, config)?;
+        execute_actions(&plan.actions, config)?;
     }
     Ok(())
 }

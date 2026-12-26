@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
@@ -97,13 +98,73 @@ fn relative_path(from: &Path, to: &Path) -> PathBuf {
     rel
 }
 
-/// Collect stow actions for a single package.
+/// Actions planned for stowing, and what they will change in the target.
+///
+/// Packages added to the same plan are planned as if the actions of the earlier
+/// ones had already run.
+#[derive(Debug, Default)]
+pub struct StowPlan {
+    pub actions: Vec<Action>,
+    /// Links that will be made, with the path each resolves to.
+    links: HashMap<PathBuf, PathBuf>,
+    /// Folded directories that will be unfolded, with the directory whose
+    /// entries each will hold links to. On disk, paths in them still lead into
+    /// that directory, so they must not be looked up there.
+    unfolded: HashMap<PathBuf, PathBuf>,
+}
+
+impl StowPlan {
+    /// What will be at `path` in the target once the planned actions have run.
+    fn existing_at(&self, path: &Path) -> Result<Existing, StowError> {
+        // A planned link to a directory may itself be unfolded later on.
+        if self.unfolded.contains_key(path) {
+            return Ok(Existing::Dir);
+        }
+        if let Some(owner) = self.links.get(path) {
+            return Ok(Existing::Link(owner.clone()));
+        }
+        if let (Some(parent), Some(name)) = (path.parent(), path.file_name())
+            && let Some(dir) = self.unfolded.get(parent)
+        {
+            return Ok(Existing::after_unfold(dir.join(name)));
+        }
+        Existing::at(path)
+    }
+
+    /// Plan a link at `dst` to the absolute path `src`.
+    fn link(&mut self, src: PathBuf, dst: PathBuf) {
+        self.actions.push(Action::CreateSymlink {
+            src: relative_path(&dst, &src),
+            dst: dst.clone(),
+        });
+        self.links.insert(dst, src);
+    }
+
+    /// Plan replacing another package's link at `dst` with one to `src`.
+    fn replace_link(&mut self, src: PathBuf, dst: PathBuf) {
+        self.actions
+            .push(Action::RemoveSymlink { path: dst.clone() });
+        self.link(src, dst);
+    }
+
+    /// Plan unfolding `dir`, a link to the directory `owner`.
+    fn unfold(&mut self, dir: PathBuf, owner: PathBuf) {
+        self.actions.push(Action::Unfold {
+            existing_link_target: relative_path(&dir, &owner),
+            dir: dir.clone(),
+        });
+        self.unfolded.insert(dir, owner);
+    }
+}
+
+/// Add the actions for stowing a single package to `plan`.
 pub fn plan_stow(
     package: &str,
     config: &Config,
     patterns: &Patterns,
     conflicts: &mut ConflictSet,
-) -> Result<Vec<Action>, StowError> {
+    plan: &mut StowPlan,
+) -> Result<(), StowError> {
     let package_dir = config.stow_dir.join(package);
     if !package_dir.is_dir() {
         return Err(StowError::PackageNotFound(package.to_string()));
@@ -113,17 +174,15 @@ pub fn plan_stow(
     let package_dir = std::fs::canonicalize(&package_dir).unwrap_or(package_dir);
     let target_dir = std::fs::canonicalize(&config.target_dir).unwrap_or(config.target_dir.clone());
 
-    let mut actions = Vec::new();
     plan_stow_dir(
         &package_dir,
         &target_dir,
-        None,
+        false,
         config,
         patterns,
         conflicts,
-        &mut actions,
-    )?;
-    Ok(actions)
+        plan,
+    )
 }
 
 /// What is at a path in the target when the planned actions reach it.
@@ -166,18 +225,16 @@ impl Existing {
 
 /// Plan stowing the entries of `src_dir` into `dst_dir`.
 ///
-/// `unfolded_from` is set if `dst_dir` is only a real directory once a planned
-/// `Action::Unfold` has run. It is the directory whose entries `dst_dir` will
-/// then hold links to. Until then, paths in `dst_dir` lead into that directory,
-/// so they must not be looked up.
+/// `unfolding` is set if stowing this package is what unfolds `dst_dir`, so
+/// that every link in there is made for the package that owned the directory.
 fn plan_stow_dir(
     src_dir: &Path,
     dst_dir: &Path,
-    unfolded_from: Option<&Path>,
+    unfolding: bool,
     config: &Config,
     patterns: &Patterns,
     conflicts: &mut ConflictSet,
-    actions: &mut Vec<Action>,
+    plan: &mut StowPlan,
 ) -> Result<(), StowError> {
     let entries = std::fs::read_dir(src_dir).map_err(|e| StowError::Io {
         path: src_dir.to_path_buf(),
@@ -186,7 +243,8 @@ fn plan_stow_dir(
 
     // The target may contain the stow directory. Replacing anything in there
     // would change a package.
-    let in_stow_dir = unfolded_from.is_none() && is_in_stow_dir(dst_dir, &config.stow_dir);
+    let in_stow_dir =
+        !plan.unfolded.contains_key(dst_dir) && is_in_stow_dir(dst_dir, &config.stow_dir);
 
     for entry in entries {
         let entry = entry.map_err(|e| StowError::Io {
@@ -199,50 +257,34 @@ fn plan_stow_dir(
             continue;
         }
 
-        let file_name = entry.file_name();
-        let dst_path = dst_dir.join(&file_name);
-        let existing = match unfolded_from {
-            Some(dir) => Existing::after_unfold(dir.join(&file_name)),
-            None => Existing::at(&dst_path)?,
-        };
+        let dst_path = dst_dir.join(entry.file_name());
+        let existing = plan.existing_at(&dst_path)?;
 
         let src_abs = std::fs::canonicalize(&src_path).unwrap_or_else(|_| src_path.clone());
         let src_is_dir = src_path.is_dir() && !is_symlink(&src_path);
 
         match existing {
             // A directory is folded: a single link represents the entire subtree.
-            Existing::Nothing => actions.push(Action::CreateSymlink {
-                src: relative_path(&dst_path, &src_abs),
-                dst: dst_path,
-            }),
+            Existing::Nothing => plan.link(src_abs, dst_path),
             Existing::Link(owner) if is_in_stow_dir(&owner, &config.stow_dir) => {
                 if owner == src_abs {
                     // Already stowed
                 } else if src_is_dir && owner.is_dir() {
                     // A different package owns this directory -- unfold and merge
-                    actions.push(Action::Unfold {
-                        dir: dst_path.clone(),
-                        existing_link_target: relative_path(&dst_path, &owner),
-                    });
+                    plan.unfold(dst_path.clone(), owner);
                     plan_stow_dir(
-                        &src_path,
-                        &dst_path,
-                        Some(&owner),
-                        config,
-                        patterns,
-                        conflicts,
-                        actions,
+                        &src_path, &dst_path, true, config, patterns, conflicts, plan,
                     )?;
                 } else if patterns.should_defer(&dst_path) {
                     // defer: skip
                 } else if !src_is_dir && !in_stow_dir && patterns.should_override(&dst_path) {
-                    plan_replace_link(&src_abs, dst_path, actions);
+                    plan.replace_link(src_abs, dst_path);
                 } else {
                     conflicts.add(dst_path, ConflictKind::OwnedByOther { owner });
                 }
             }
             Existing::Dir if src_is_dir => plan_stow_dir(
-                &src_path, &dst_path, None, config, patterns, conflicts, actions,
+                &src_path, &dst_path, false, config, patterns, conflicts, plan,
             )?,
             _ if patterns.should_defer(&dst_path) => {}
             Existing::File
@@ -253,40 +295,22 @@ fn plan_stow_dir(
             {
                 // The move replaces `src_path` itself, even if it is a symlink,
                 // so link to it rather than to what it resolves to now.
-                let rel = relative_path(&dst_path, &src_path);
-                actions.push(Action::Adopt {
+                plan.actions.push(Action::Adopt {
                     target: dst_path.clone(),
-                    package_file: src_path,
+                    package_file: src_path.clone(),
                 });
-                actions.push(Action::CreateSymlink {
-                    src: rel,
-                    dst: dst_path,
-                });
+                plan.link(src_path, dst_path);
             }
             // Unfolding makes this link for the other package, wherever it leads.
             Existing::Link(_)
-                if !src_is_dir
-                    && unfolded_from.is_some()
-                    && patterns.should_override(&dst_path) =>
+                if !src_is_dir && unfolding && patterns.should_override(&dst_path) =>
             {
-                plan_replace_link(&src_abs, dst_path, actions);
+                plan.replace_link(src_abs, dst_path);
             }
             _ => conflicts.add(dst_path, ConflictKind::ExistingFile),
         }
     }
     Ok(())
-}
-
-/// Plan replacing another package's link at `dst_path` with one to `src_abs`.
-fn plan_replace_link(src_abs: &Path, dst_path: PathBuf, actions: &mut Vec<Action>) {
-    let rel = relative_path(&dst_path, src_abs);
-    actions.push(Action::RemoveSymlink {
-        path: dst_path.clone(),
-    });
-    actions.push(Action::CreateSymlink {
-        src: rel,
-        dst: dst_path,
-    });
 }
 
 /// Returns true if `path` resolves to somewhere inside `stow_dir`, as it does

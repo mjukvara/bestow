@@ -1,10 +1,11 @@
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 
 use tempfile::TempDir;
 
-use bestow::{Config, Operation, ignore::Patterns, run};
+use bestow::{Config, Operation, StowError, ignore::Patterns, run};
 
 fn make_config(stow_dir: &Path, target_dir: &Path, op: Operation) -> Config {
     Config {
@@ -233,6 +234,117 @@ fn test_dry_run_no_changes() {
 
     // Nothing should have been created
     assert!(!target_dir.join("file.txt").exists());
+}
+
+/// Stow `packages` with a dry run and then for real, and return the actions that
+/// each printed.
+fn dry_and_real_actions(stow_dir: &Path, target_dir: &Path, packages: &[&str]) -> [Vec<String>; 2] {
+    let run_bestow = |flag: &str| {
+        let output = Command::new(env!("CARGO_BIN_EXE_bestow"))
+            .arg("-d")
+            .arg(stow_dir)
+            .arg("-t")
+            .arg(target_dir)
+            .arg(flag)
+            .args(packages)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        output
+    };
+    let actions = |output: Vec<u8>, prefix: &str| {
+        let output = String::from_utf8(output).unwrap();
+        let lines = output.lines();
+        lines
+            .map(|line| line.strip_prefix(prefix).unwrap().to_string())
+            .collect()
+    };
+
+    let dry = actions(run_bestow("-n").stdout, "[dry-run] ");
+    let real = actions(run_bestow("-v").stderr, "[bestow] ");
+    [dry, real]
+}
+
+#[test]
+fn test_dry_run_plans_shared_directories_as_stowed() {
+    let tmp = TempDir::new().unwrap();
+    let stow_dir = tmp.path().join("stow");
+    let target_dir = tmp.path().join("target");
+    fs::create_dir_all(&target_dir).unwrap();
+    write_file(&stow_dir.join("pkgA/bin/one"), "one");
+    write_file(&stow_dir.join("pkgA/a/b/one"), "one");
+    write_file(&stow_dir.join("pkgB/bin/two"), "two");
+    write_file(&stow_dir.join("pkgB/a/b/two"), "two");
+    write_file(&stow_dir.join("pkgC/bin/three"), "three");
+    write_file(&stow_dir.join("pkgC/a/b/three"), "three");
+
+    let [dry, real] = dry_and_real_actions(&stow_dir, &target_dir, &["pkgA", "pkgB", "pkgC"]);
+
+    assert!(!real.is_empty());
+    assert_eq!(dry, real);
+}
+
+/// The first package's directory is folded in the target before the run.
+#[test]
+fn test_dry_run_plans_already_folded_directory_as_stowed() {
+    let tmp = TempDir::new().unwrap();
+    let stow_dir = tmp.path().join("stow");
+    let target_dir = tmp.path().join("target");
+    fs::create_dir_all(&target_dir).unwrap();
+    write_file(&stow_dir.join("pkgA/a/b/one"), "one");
+    write_file(&stow_dir.join("pkgB/a/two"), "two");
+    write_file(&stow_dir.join("pkgC/a/b/three"), "three");
+    let config = make_config(&stow_dir, &target_dir, Operation::Stow);
+    run(&config, &["pkgA".to_string()], &empty_patterns()).unwrap();
+
+    let [dry, real] = dry_and_real_actions(&stow_dir, &target_dir, &["pkgB", "pkgC"]);
+
+    assert!(!real.is_empty());
+    assert_eq!(dry, real);
+}
+
+#[test]
+fn test_dry_run_reports_conflict_between_packages() {
+    let tmp = TempDir::new().unwrap();
+    let stow_dir = tmp.path().join("stow");
+    let target_dir = tmp.path().join("target");
+    fs::create_dir_all(&target_dir).unwrap();
+    write_file(&stow_dir.join("pkgA/bin/tool"), "a");
+    write_file(&stow_dir.join("pkgB/bin/tool"), "b");
+
+    let mut config = make_config(&stow_dir, &target_dir, Operation::Stow);
+    config.dry_run = true;
+    let packages = ["pkgA".to_string(), "pkgB".to_string()];
+    let error = run(&config, &packages, &empty_patterns()).unwrap_err();
+
+    assert!(matches!(error, StowError::Conflicts(_)), "{error}");
+    assert!(list_tree(&target_dir).is_empty());
+}
+
+/// A link that leads out of the stow directory only counts as a package's while
+/// its directory is being unfolded, not for the packages after that.
+#[cfg(unix)]
+#[test]
+fn test_dry_run_reports_foreign_link_in_unfolded_directory() {
+    let tmp = TempDir::new().unwrap();
+    let stow_dir = tmp.path().join("stow");
+    let target_dir = tmp.path().join("target");
+    fs::create_dir_all(&target_dir).unwrap();
+    let outside = tmp.path().join("outside");
+    write_file(&outside, "outside");
+    write_file(&stow_dir.join("pkgA/bin/one"), "one");
+    std::os::unix::fs::symlink(&outside, stow_dir.join("pkgA/bin/tool")).unwrap();
+    write_file(&stow_dir.join("pkgB/bin/two"), "two");
+    write_file(&stow_dir.join("pkgC/bin/tool"), "tool");
+
+    let patterns = Patterns::new(&[], &[], &["tool".to_string()]).unwrap();
+    let packages = ["pkgA", "pkgB", "pkgC"].map(String::from);
+    let mut config = make_config(&stow_dir, &target_dir, Operation::Stow);
+    for dry_run in [true, false] {
+        config.dry_run = dry_run;
+        let error = run(&config, &packages, &patterns).unwrap_err();
+        assert!(matches!(error, StowError::Conflicts(_)), "{error}");
+    }
 }
 
 #[test]
