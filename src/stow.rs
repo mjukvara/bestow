@@ -117,7 +117,7 @@ pub fn plan_stow(
     plan_stow_dir(
         &package_dir,
         &target_dir,
-        &package_dir,
+        None,
         config,
         patterns,
         conflicts,
@@ -126,10 +126,54 @@ pub fn plan_stow(
     Ok(actions)
 }
 
+/// What is at a path in the target when the planned actions reach it.
+enum Existing {
+    Nothing,
+    /// A symlink, with the path it resolves to.
+    Link(PathBuf),
+    Dir,
+    File,
+}
+
+impl Existing {
+    fn at(path: &Path) -> Result<Self, StowError> {
+        if is_symlink(path) {
+            let link_target = read_link_target(path)?;
+            // Joining an absolute link target replaces the parent.
+            let resolved = path.parent().unwrap_or(Path::new(".")).join(link_target);
+            Ok(Self::Link(
+                std::fs::canonicalize(&resolved).unwrap_or(resolved),
+            ))
+        } else if path.is_dir() {
+            Ok(Self::Dir)
+        } else if path.exists() {
+            Ok(Self::File)
+        } else {
+            Ok(Self::Nothing)
+        }
+    }
+
+    /// The link that `Action::Unfold` will make for `path`, an entry of the
+    /// directory that the folded link points to.
+    fn after_unfold(path: PathBuf) -> Self {
+        if path.symlink_metadata().is_ok() {
+            Self::Link(std::fs::canonicalize(&path).unwrap_or(path))
+        } else {
+            Self::Nothing
+        }
+    }
+}
+
+/// Plan stowing the entries of `src_dir` into `dst_dir`.
+///
+/// `unfolded_from` is set if `dst_dir` is only a real directory once a planned
+/// `Action::Unfold` has run. It is the directory whose entries `dst_dir` will
+/// then hold links to. Until then, paths in `dst_dir` lead into that directory,
+/// so they must not be looked up.
 fn plan_stow_dir(
     src_dir: &Path,
     dst_dir: &Path,
-    package_root: &Path,
+    unfolded_from: Option<&Path>,
     config: &Config,
     patterns: &Patterns,
     conflicts: &mut ConflictSet,
@@ -140,12 +184,9 @@ fn plan_stow_dir(
         source: e,
     })?;
 
-    // Only a folded directory about to be unfolded is still a link here. What is
-    // in it belongs to another package, and will be links once it is unfolded.
-    let in_folded_dir = is_symlink(dst_dir);
-    // Further down in a folded directory, `dst_dir` is still inside the other
-    // package after unfolding, so replacing anything in it would change that package.
-    let in_other_package = !in_folded_dir && is_in_stow_dir(dst_dir, &config.stow_dir);
+    // The target may contain the stow directory. Replacing anything in there
+    // would change a package.
+    let in_stow_dir = unfolded_from.is_none() && is_in_stow_dir(dst_dir, &config.stow_dir);
 
     for entry in entries {
         let entry = entry.map_err(|e| StowError::Io {
@@ -160,151 +201,85 @@ fn plan_stow_dir(
 
         let file_name = entry.file_name();
         let dst_path = dst_dir.join(&file_name);
+        let existing = match unfolded_from {
+            Some(dir) => Existing::after_unfold(dir.join(&file_name)),
+            None => Existing::at(&dst_path)?,
+        };
 
+        let src_abs = std::fs::canonicalize(&src_path).unwrap_or_else(|_| src_path.clone());
         let src_is_dir = src_path.is_dir() && !is_symlink(&src_path);
 
-        if src_is_dir {
-            // Try to fold: can we represent the entire subtree as a single dir symlink?
-            if !dst_path.exists() && !is_symlink(&dst_path) {
-                // Target doesn't exist at all — fold the whole directory
-                let src_abs = std::fs::canonicalize(&src_path).unwrap_or_else(|_| src_path.clone());
-                let rel = relative_path(&dst_path, &src_abs);
-                actions.push(Action::CreateSymlink {
-                    src: rel,
-                    dst: dst_path,
-                });
-            } else if is_symlink(&dst_path) && is_stow_symlink(&dst_path, &config.stow_dir) {
-                // It's a folded dir from stow — need to unfold before descending
-                let link_target = read_link_target(&dst_path)?;
-                let abs_target = if link_target.is_absolute() {
-                    link_target.clone()
-                } else {
-                    let parent = dst_path.parent().unwrap_or(Path::new("."));
-                    parent.join(&link_target)
-                };
-
-                // Check if symlink already points to our source directory (already stowed)
-                let src_canon =
-                    std::fs::canonicalize(&src_path).unwrap_or_else(|_| src_path.clone());
-                let dst_canon =
-                    std::fs::canonicalize(&abs_target).unwrap_or_else(|_| abs_target.clone());
-                if src_canon == dst_canon {
-                    // Already correctly stowed — nothing to do
-                } else if abs_target.is_dir() {
-                    // Different stow package owns this dir — unfold and merge
+        match existing {
+            // A directory is folded: a single link represents the entire subtree.
+            Existing::Nothing => actions.push(Action::CreateSymlink {
+                src: relative_path(&dst_path, &src_abs),
+                dst: dst_path,
+            }),
+            Existing::Link(owner) if is_in_stow_dir(&owner, &config.stow_dir) => {
+                if owner == src_abs {
+                    // Already stowed
+                } else if src_is_dir && owner.is_dir() {
+                    // A different package owns this directory -- unfold and merge
                     actions.push(Action::Unfold {
                         dir: dst_path.clone(),
-                        existing_link_target: link_target,
+                        existing_link_target: relative_path(&dst_path, &owner),
                     });
-                    // After unfolding, we recurse as if dst_path is a real dir.
-                    // We plan into a "virtual" real dir state.
-                    plan_stow_dir_after_unfold(
+                    plan_stow_dir(
                         &src_path,
                         &dst_path,
-                        package_root,
+                        Some(&owner),
                         config,
                         patterns,
                         conflicts,
                         actions,
                     )?;
+                } else if patterns.should_defer(&dst_path) {
+                    // defer: skip
+                } else if !src_is_dir && !in_stow_dir && patterns.should_override(&dst_path) {
+                    plan_replace_link(&src_abs, dst_path, actions);
                 } else {
-                    conflicts.add(dst_path, ConflictKind::ExistingFile);
-                }
-            } else if dst_path.is_dir() && !is_symlink(&dst_path) {
-                // Real dir exists — recurse
-                plan_stow_dir(
-                    &src_path,
-                    &dst_path,
-                    package_root,
-                    config,
-                    patterns,
-                    conflicts,
-                    actions,
-                )?;
-            } else {
-                // Something else is in the way
-                if !patterns.should_defer(&dst_path) {
-                    conflicts.add(dst_path, ConflictKind::ExistingFile);
+                    conflicts.add(dst_path, ConflictKind::OwnedByOther { owner });
                 }
             }
-        } else {
-            // src is a file (or a symlink in the package)
-            if !dst_path.exists() && !is_symlink(&dst_path) {
-                let src_abs = std::fs::canonicalize(&src_path).unwrap_or_else(|_| src_path.clone());
-                let rel = relative_path(&dst_path, &src_abs);
+            Existing::Dir if src_is_dir => plan_stow_dir(
+                &src_path, &dst_path, None, config, patterns, conflicts, actions,
+            )?,
+            _ if patterns.should_defer(&dst_path) => {}
+            Existing::File
+                if !src_is_dir
+                    && config.adopt
+                    && dst_path.is_file()
+                    && !is_in_stow_dir(&dst_path, &config.stow_dir) =>
+            {
+                // The move replaces `src_path` itself, even if it is a symlink,
+                // so link to it rather than to what it resolves to now.
+                let rel = relative_path(&dst_path, &src_path);
+                actions.push(Action::Adopt {
+                    target: dst_path.clone(),
+                    package_file: src_path,
+                });
                 actions.push(Action::CreateSymlink {
                     src: rel,
                     dst: dst_path,
                 });
-            } else if is_symlink(&dst_path) {
-                if is_stow_symlink(&dst_path, &config.stow_dir) {
-                    // Check if it points to our same package
-                    let link_target = read_link_target(&dst_path)?;
-                    let abs_target = if link_target.is_absolute() {
-                        link_target
-                    } else {
-                        let parent = dst_path.parent().unwrap_or(Path::new("."));
-                        parent.join(link_target)
-                    };
-                    let pkg_abs =
-                        std::fs::canonicalize(&src_path).unwrap_or_else(|_| src_path.clone());
-                    let tgt_abs = std::fs::canonicalize(&abs_target).unwrap_or(abs_target);
-                    if pkg_abs == tgt_abs {
-                        // Already stowed from same package, skip
-                    } else if patterns.should_defer(&dst_path) {
-                        // defer: skip
-                    } else if !in_other_package && patterns.should_override(&dst_path) {
-                        plan_replace_link(&src_path, dst_path, actions);
-                    } else {
-                        conflicts.add(
-                            dst_path.clone(),
-                            ConflictKind::OwnedByOther { owner: tgt_abs },
-                        );
-                    }
-                } else {
-                    // Symlink not owned by stow
-                    if patterns.should_defer(&dst_path) {
-                        // defer
-                    } else if in_folded_dir && patterns.should_override(&dst_path) {
-                        plan_replace_link(&src_path, dst_path, actions);
-                    } else {
-                        conflicts.add(dst_path, ConflictKind::ExistingFile);
-                    }
-                }
-            } else if dst_path.exists() {
-                // Regular file in the way
-                if patterns.should_defer(&dst_path) {
-                    // defer: skip
-                } else if config.adopt
-                    && dst_path.is_file()
-                    && !is_in_stow_dir(&dst_path, &config.stow_dir)
-                {
-                    // The move replaces `src_path` itself, even if it is a symlink,
-                    // so link to it rather than to what it resolves to now.
-                    let rel = relative_path(&dst_path, &src_path);
-                    actions.push(Action::Adopt {
-                        target: dst_path.clone(),
-                        package_file: src_path,
-                    });
-                    actions.push(Action::CreateSymlink {
-                        src: rel,
-                        dst: dst_path,
-                    });
-                } else if in_folded_dir && patterns.should_override(&dst_path) {
-                    plan_replace_link(&src_path, dst_path, actions);
-                } else {
-                    conflicts.add(dst_path, ConflictKind::ExistingFile);
-                }
             }
+            // Unfolding makes this link for the other package, wherever it leads.
+            Existing::Link(_)
+                if !src_is_dir
+                    && unfolded_from.is_some()
+                    && patterns.should_override(&dst_path) =>
+            {
+                plan_replace_link(&src_abs, dst_path, actions);
+            }
+            _ => conflicts.add(dst_path, ConflictKind::ExistingFile),
         }
     }
     Ok(())
 }
 
-/// Plan replacing another package's link at `dst_path` with one to `src_path`.
-fn plan_replace_link(src_path: &Path, dst_path: PathBuf, actions: &mut Vec<Action>) {
-    let src_abs = std::fs::canonicalize(src_path).unwrap_or_else(|_| src_path.to_path_buf());
-    let rel = relative_path(&dst_path, &src_abs);
+/// Plan replacing another package's link at `dst_path` with one to `src_abs`.
+fn plan_replace_link(src_abs: &Path, dst_path: PathBuf, actions: &mut Vec<Action>) {
+    let rel = relative_path(&dst_path, src_abs);
     actions.push(Action::RemoveSymlink {
         path: dst_path.clone(),
     });
@@ -320,29 +295,6 @@ fn is_in_stow_dir(path: &Path, stow_dir: &Path) -> bool {
     let path = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     let stow_dir = std::fs::canonicalize(stow_dir).unwrap_or_else(|_| stow_dir.to_path_buf());
     path.starts_with(stow_dir)
-}
-
-/// Plan stow into a directory that will be unfolded at execution time.
-/// The `Action::Unfold` already handles re-creating the old package's symlinks,
-/// so here we only need to plan the new package's files.
-fn plan_stow_dir_after_unfold(
-    src_dir: &Path,
-    dst_dir: &Path,
-    package_root: &Path,
-    config: &Config,
-    patterns: &Patterns,
-    conflicts: &mut ConflictSet,
-    actions: &mut Vec<Action>,
-) -> Result<(), StowError> {
-    plan_stow_dir(
-        src_dir,
-        dst_dir,
-        package_root,
-        config,
-        patterns,
-        conflicts,
-        actions,
-    )
 }
 
 /// Collect unstow actions for a single package.

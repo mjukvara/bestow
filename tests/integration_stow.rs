@@ -1,5 +1,6 @@
+use std::collections::BTreeSet;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use tempfile::TempDir;
 
@@ -113,6 +114,81 @@ fn test_stow_multiple_packages_tree_unfolding() {
     );
     assert!(is_symlink(&bin.join("foo")), "foo should be a symlink");
     assert!(is_symlink(&bin.join("bar")), "bar should be a symlink");
+}
+
+/// Paths of everything under `dir`, without following links.
+fn list_tree(dir: &Path) -> BTreeSet<PathBuf> {
+    let mut paths = BTreeSet::new();
+    for entry in fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() && !is_symlink(&path) {
+            paths.extend(list_tree(&path));
+        }
+        paths.insert(path);
+    }
+    paths
+}
+
+#[test]
+fn test_unfolding_nested_directories() {
+    let tmp = TempDir::new().unwrap();
+    let stow_dir = tmp.path().join("stow");
+    let target_dir = tmp.path().join("target");
+    fs::create_dir_all(&target_dir).unwrap();
+    write_file(&stow_dir.join("pkgA/a/b/c/one"), "one");
+    write_file(&stow_dir.join("pkgA/a/b/only_a/file"), "only a");
+    write_file(&stow_dir.join("pkgB/a/b/c/two"), "two");
+    write_file(&stow_dir.join("pkgB/a/b/only_b/file"), "only b");
+    let stow_tree = list_tree(&stow_dir);
+
+    let config = make_config(&stow_dir, &target_dir, Operation::Stow);
+    let packages = ["pkgA".to_string(), "pkgB".to_string()];
+    run(&config, &packages, &empty_patterns()).unwrap();
+
+    assert_eq!(list_tree(&stow_dir), stow_tree);
+    let read = |path: &str| fs::read_to_string(target_dir.join(path)).unwrap();
+    assert_eq!(read("a/b/c/one"), "one");
+    assert_eq!(read("a/b/c/two"), "two");
+    assert!(is_symlink(&target_dir.join("a/b/only_a")));
+    assert!(is_symlink(&target_dir.join("a/b/only_b")));
+
+    // Stowing again finds everything in place, and unstowing removes it all.
+    let target_tree = list_tree(&target_dir);
+    run(&config, &packages, &empty_patterns()).unwrap();
+    assert_eq!(list_tree(&target_dir), target_tree);
+
+    let config = make_config(&stow_dir, &target_dir, Operation::Unstow);
+    run(&config, &packages, &empty_patterns()).unwrap();
+    assert!(list_tree(&target_dir).is_empty());
+    assert_eq!(list_tree(&stow_dir), stow_tree);
+}
+
+/// The directory to unfold in the target is a link in the first package too,
+/// which must stay as it is.
+#[cfg(unix)]
+#[test]
+fn test_unfolding_keeps_directory_link_in_package() {
+    let tmp = TempDir::new().unwrap();
+    let stow_dir = tmp.path().join("stow");
+    let target_dir = tmp.path().join("target");
+    fs::create_dir_all(&target_dir).unwrap();
+    write_file(&stow_dir.join("shared/d/one"), "one");
+    write_file(&stow_dir.join("pkgA/a/b/other"), "other");
+    let link_a = stow_dir.join("pkgA/a/b/d");
+    let link_target = Path::new("../../../shared/d");
+    std::os::unix::fs::symlink(link_target, &link_a).unwrap();
+    write_file(&stow_dir.join("pkgB/a/b/d/two"), "two");
+    let stow_tree = list_tree(&stow_dir);
+
+    let config = make_config(&stow_dir, &target_dir, Operation::Stow);
+    let packages = ["pkgA".to_string(), "pkgB".to_string()];
+    run(&config, &packages, &empty_patterns()).unwrap();
+
+    assert_eq!(fs::read_link(&link_a).unwrap(), link_target);
+    assert_eq!(list_tree(&stow_dir), stow_tree);
+    let read = |path: &str| fs::read_to_string(target_dir.join(path)).unwrap();
+    assert_eq!(read("a/b/d/one"), "one");
+    assert_eq!(read("a/b/d/two"), "two");
 }
 
 #[test]

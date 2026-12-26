@@ -310,10 +310,8 @@ fn test_override_replaces_file_in_folded_directory() {
     assert_eq!(fs::read_to_string(&file_a).unwrap(), "tool from pkgA");
 }
 
-/// Unfolding `a` leaves `a/b` a link into the other package, so removing
-/// `a/b/tool` would delete that package's file.
 #[test]
-fn test_override_keeps_file_deeper_in_folded_directory() {
+fn test_override_replaces_file_deeper_in_folded_directory() {
     let tmp = TempDir::new().unwrap();
     let config = stow_config(&tmp);
     let file_a = config.stow_dir.join("pkgA/a/b/tool");
@@ -321,9 +319,12 @@ fn test_override_keeps_file_deeper_in_folded_directory() {
     write_file(&config.stow_dir.join("pkgB/a/b/tool"), "tool from pkgB");
     run(&config, &["pkgA".to_string()], &empty_patterns()).unwrap();
 
-    let result = run(&config, &["pkgB".to_string()], &override_patterns("tool"));
+    run(&config, &["pkgB".to_string()], &override_patterns("tool")).unwrap();
 
-    assert!(matches!(result, Err(StowError::Conflicts(_))));
+    assert_eq!(
+        fs::read_to_string(config.target_dir.join("a/b/tool")).unwrap(),
+        "tool from pkgB"
+    );
     assert!(!is_symlink(&file_a));
     assert_eq!(fs::read_to_string(&file_a).unwrap(), "tool from pkgA");
 }
@@ -332,7 +333,7 @@ fn test_override_keeps_file_deeper_in_folded_directory() {
 /// directory, so it looks like a link that a package owns in the target.
 #[cfg(unix)]
 #[test]
-fn test_override_keeps_symlink_deeper_in_folded_directory() {
+fn test_override_replaces_symlink_deeper_in_folded_directory() {
     let tmp = TempDir::new().unwrap();
     let config = stow_config(&tmp);
     let link_a = config.stow_dir.join("pkgA/a/b/tool");
@@ -342,10 +343,52 @@ fn test_override_keeps_symlink_deeper_in_folded_directory() {
     write_file(&config.stow_dir.join("pkgB/a/b/tool"), "tool from pkgB");
     run(&config, &["pkgA".to_string()], &empty_patterns()).unwrap();
 
-    let result = run(&config, &["pkgB".to_string()], &override_patterns("tool"));
+    run(&config, &["pkgB".to_string()], &override_patterns("tool")).unwrap();
+
+    assert_eq!(
+        fs::read_to_string(config.target_dir.join("a/b/tool")).unwrap(),
+        "tool from pkgB"
+    );
+    assert_eq!(fs::read_link(&link_a).unwrap(), Path::new("../../real"));
+}
+
+#[test]
+fn test_file_deeper_in_folded_directory_blocks_directory() {
+    let tmp = TempDir::new().unwrap();
+    let config = stow_config(&tmp);
+    write_file(&config.stow_dir.join("pkgA/a/b/conf"), "conf from pkgA");
+    write_file(&config.stow_dir.join("pkgB/a/b/conf/file"), "file");
+    run(&config, &["pkgA".to_string()], &empty_patterns()).unwrap();
+
+    let result = run(&config, &["pkgB".to_string()], &empty_patterns());
 
     assert!(matches!(result, Err(StowError::Conflicts(_))));
-    assert_eq!(fs::read_link(&link_a).unwrap(), Path::new("../../real"));
+    assert!(is_symlink(&config.target_dir.join("a")));
+
+    let defer = Patterns::new(&[], &["conf".to_string()], &[]).unwrap();
+    run(&config, &["pkgB".to_string()], &defer).unwrap();
+
+    assert_eq!(
+        fs::read_to_string(config.target_dir.join("a/b/conf")).unwrap(),
+        "conf from pkgA"
+    );
+}
+
+#[test]
+fn test_defer_skips_directory_blocked_by_linked_file() {
+    let tmp = TempDir::new().unwrap();
+    let config = stow_config(&tmp);
+    write_file(&config.stow_dir.join("pkgA/conf"), "conf from pkgA");
+    write_file(&config.stow_dir.join("pkgB/conf/file"), "file");
+    run(&config, &["pkgA".to_string()], &empty_patterns()).unwrap();
+
+    let defer = Patterns::new(&[], &["conf".to_string()], &[]).unwrap();
+    run(&config, &["pkgB".to_string()], &defer).unwrap();
+
+    assert_eq!(
+        fs::read_to_string(config.target_dir.join("conf")).unwrap(),
+        "conf from pkgA"
+    );
 }
 
 #[test]
