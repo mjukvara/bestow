@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 use std::process;
 
-use bestow::{Config, Operation, StowError, cli::Cli, ignore::Patterns, run};
+use bestow::{Config, Operation, StowError, cli::Cli, ignore::Patterns, run, stow::package_path};
 use clap::Parser;
 
 fn main() {
@@ -37,10 +37,11 @@ fn main() {
 
     // Validate packages exist
     for pkg in &cli.packages {
-        let pkg_path = stow_dir.join(pkg);
-        if !pkg_path.is_dir() {
+        let pkg = package_path(pkg);
+        if !stow_dir.join(pkg).is_dir() {
             eprintln!(
-                "bestow: package not found: {pkg} (looked in {})",
+                "bestow: package not found: {} (looked in {})",
+                pkg.display(),
                 stow_dir.display()
             );
             process::exit(1);

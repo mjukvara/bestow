@@ -218,17 +218,25 @@ impl StowPlan {
     }
 }
 
+/// Returns the path of `package` in the stow directory, without the `./` or `.\`
+/// that shell completion may put in front of it.
+pub fn package_path(package: &str) -> &Path {
+    let path = Path::new(package);
+    path.strip_prefix(Component::CurDir).unwrap_or(path)
+}
+
 /// Returns the directory of `package`, whose name must not lead out of the stow
 /// directory. It is resolved, unless the package is a symlink to somewhere else:
 /// links have to go through the stow directory to be recognised as a package's.
 fn find_package_dir(package: &str, config: &Config) -> Result<PathBuf, StowError> {
-    let mut components = Path::new(package).components().peekable();
+    let path = package_path(package);
+    let mut components = path.components().peekable();
     if components.peek().is_none() || !components.all(|c| matches!(c, Component::Normal(_))) {
         return Err(StowError::InvalidPackageName(package.to_string()));
     }
-    let package_dir = config.stow_dir.join(package);
+    let package_dir = config.stow_dir.join(path);
     if !package_dir.is_dir() {
-        return Err(StowError::PackageNotFound(package.to_string()));
+        return Err(StowError::PackageNotFound(path.display().to_string()));
     }
     // Canonicalize so relative symlink targets are computed correctly on
     // platforms where temp/home dirs involve symlinks (e.g. /var → /private/var on macOS).
@@ -237,7 +245,7 @@ fn find_package_dir(package: &str, config: &Config) -> Result<PathBuf, StowError
     if resolved.starts_with(&stow_dir) {
         Ok(resolved)
     } else {
-        Ok(stow_dir.join(package))
+        Ok(stow_dir.join(path))
     }
 }
 

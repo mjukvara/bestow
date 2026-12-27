@@ -264,7 +264,7 @@ fn test_package_name_leading_out_of_stow_dir_is_refused() {
             target_dir: stow.target_dir.clone(),
             ..stow
         };
-        for name in ["..", "../", "pkg/../..", absolute, ".", ""] {
+        for name in ["..", "../", "pkg/../..", absolute, ".", "./", "./..", ""] {
             // The valid package before it must not be stowed either.
             let packages = ["pkg".to_string(), name.to_string()];
             let result = run(&config, &packages, &empty_patterns());
@@ -279,15 +279,39 @@ fn test_package_name_leading_out_of_stow_dir_is_refused() {
     }
 }
 
-/// Shell completion adds the slash.
+/// Bash completes a package name to `pkg/`, and PowerShell to `.\pkg`.
 #[test]
-fn test_package_name_with_trailing_slash() {
+fn test_package_name_from_shell_completion() {
+    let mut names = vec!["pkg/", "./pkg", "./pkg/"];
+    if cfg!(windows) {
+        names.extend([r"pkg\", r".\pkg", r".\pkg\"]);
+    }
     let tmp = TempDir::new().unwrap();
-    let (config, _) = adopt_config_in_target(&tmp);
+    let (stow, _) = adopt_config_in_target(&tmp);
+    let link = tmp.path().join("bin");
+    let run_operation = |operation, name: &str| {
+        let config = Config {
+            operation,
+            stow_dir: stow.stow_dir.clone(),
+            target_dir: stow.target_dir.clone(),
+            ..stow
+        };
+        run(&config, &[name.to_string()], &empty_patterns())
+            .unwrap_or_else(|e| panic!("{operation:?} {name:?}: {e}"));
+    };
 
-    run(&config, &["pkg/".to_string()], &empty_patterns()).unwrap();
-
-    assert!(is_symlink(&tmp.path().join("bin")));
+    for name in names {
+        // The second time finds the links of the first.
+        for operation in [Operation::Stow, Operation::Stow, Operation::Restow] {
+            run_operation(operation, name);
+            assert_eq!(
+                fs::read_link(&link).unwrap(),
+                Path::new("stow").join("pkg").join("bin")
+            );
+        }
+        run_operation(Operation::Unstow, name);
+        assert!(link.symlink_metadata().is_err(), "{name:?}");
+    }
 }
 
 #[cfg(unix)]
