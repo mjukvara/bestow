@@ -407,13 +407,23 @@ pub fn plan_unstow(
     let target_dir = std::fs::canonicalize(&config.target_dir).unwrap_or(config.target_dir.clone());
     for package in packages {
         let package_dir = find_package_dir(package, config)?;
-        plan_unstow_dir(&package_dir, &target_dir, config, patterns, plan)?;
+        plan_unstow_dir(
+            &package_dir,
+            &package_dir,
+            &target_dir,
+            config,
+            patterns,
+            plan,
+        )?;
     }
     plan.remove_emptied_dirs(&target_dir);
     Ok(())
 }
 
+/// Plan unstowing `src_dir`, a directory in the package at `package_dir`, from
+/// `dst_dir`.
 fn plan_unstow_dir(
+    package_dir: &Path,
     src_dir: &Path,
     dst_dir: &Path,
     config: &Config,
@@ -447,10 +457,54 @@ fn plan_unstow_dir(
                 plan.unlink(dst_path);
             }
         } else if src_path.is_dir() && !is_symlink(&src_path) && dst_path.is_dir() {
-            plan_unstow_dir(&src_path, &dst_path, config, patterns, plan)?;
+            plan_unstow_dir(package_dir, &src_path, &dst_path, config, patterns, plan)?;
         }
     }
+    plan_unlink_gone(package_dir, dst_dir, config, patterns, plan);
     Ok(())
+}
+
+/// Plan removing the links in `dst_dir` that lead to files gone from the package
+/// at `package_dir`.
+fn plan_unlink_gone(
+    package_dir: &Path,
+    dst_dir: &Path,
+    config: &Config,
+    patterns: &Patterns,
+    plan: &mut StowPlan,
+) {
+    // Links in the stow directory are part of a package.
+    if is_in_stow_dir(dst_dir, &config.stow_dir) {
+        return;
+    }
+    // Most of what is here has nothing to do with bestow, so what cannot be read
+    // is no reason to fail.
+    let Ok(entries) = std::fs::read_dir(dst_dir) else {
+        return;
+    };
+    let stow_dir = canonical(&config.stow_dir);
+
+    for path in entries.flatten().map(|entry| entry.path()) {
+        if !is_symlink(&path) || patterns.should_ignore(&path) {
+            continue;
+        }
+        let Ok(destination) = link_destination(&path, &stow_dir) else {
+            continue;
+        };
+        if destination.starts_with(&stow_dir)
+            && destination.starts_with(package_dir)
+            && is_gone(&destination)
+        {
+            plan.unlink(path);
+        }
+    }
+}
+
+/// Returns true if nothing is at `path`, not even a broken symlink. A path that we
+/// may not look at is not known to be gone.
+fn is_gone(path: &Path) -> bool {
+    path.symlink_metadata()
+        .is_err_and(|e| matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory))
 }
 
 /// Execute a list of planned actions.

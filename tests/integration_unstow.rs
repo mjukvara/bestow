@@ -302,3 +302,78 @@ fn test_directories_with_only_ignored_files_stay_folded() {
 
     assert_eq!(links, ["d/e"]);
 }
+
+/// Stow a package, remove some of its files, and run `op` on it. Return the
+/// links that are then in the target.
+fn links_after_removing_files(op: Operation) -> Vec<String> {
+    let tmp = TempDir::new().unwrap();
+    let stow_dir = tmp.path().join("stow");
+    let target_dir = tmp.path().join("target");
+    for file in ["p/a", "p/b", "p/d/a", "p/d/b", "p/folded/a", "q/b2"] {
+        write_file(&stow_dir.join(file), "content");
+    }
+    // `d` has something else in it, so it is never folded
+    fs::create_dir_all(target_dir.join("d/other")).unwrap();
+
+    let config = make_config(&stow_dir, &target_dir, Operation::Stow);
+    let packages = ["p".to_string(), "q".to_string()];
+    run(&config, &packages, &empty_patterns()).unwrap();
+
+    for file in ["p/b", "p/d/b", "q/b2"] {
+        fs::remove_file(stow_dir.join(file)).unwrap();
+    }
+    fs::remove_dir_all(stow_dir.join("p/folded")).unwrap();
+
+    let config = make_config(&stow_dir, &target_dir, op);
+    run(&config, &packages[..1], &empty_patterns()).unwrap();
+
+    let mut links = Vec::new();
+    list_links(&target_dir, "", &mut links);
+    links.sort();
+    links
+}
+
+#[test]
+fn test_unstow_removes_links_to_files_gone_from_package() {
+    // The link into `q` is not this package's
+    assert_eq!(links_after_removing_files(Operation::Unstow), ["b2"]);
+}
+
+#[test]
+fn test_restow_removes_links_to_files_gone_from_package() {
+    assert_eq!(
+        links_after_removing_files(Operation::Restow),
+        ["a", "b2", "d/a"]
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn test_unstow_keeps_other_broken_links() {
+    use std::os::unix::fs::symlink;
+
+    let tmp = TempDir::new().unwrap();
+    let stow_dir = tmp.path().join("stow");
+    // The target contains the stow directory, and the package has a directory
+    // with the same path as itself
+    let target_dir = tmp.path();
+    write_file(&stow_dir.join("p/file"), "content");
+    write_file(&stow_dir.join("p/stow/p/file"), "content");
+
+    let links = [
+        ("outside", "gone"),
+        ("similar-name", "stow/p2/gone"),
+        ("ignored~", "stow/p/gone"),
+        ("stow/p/in-package", "gone"),
+    ];
+    for (link, destination) in links {
+        symlink(destination, target_dir.join(link)).unwrap();
+    }
+
+    let config = make_config(&stow_dir, target_dir, Operation::Unstow);
+    run(&config, &["p".to_string()], &empty_patterns()).unwrap();
+
+    for (link, _) in links {
+        assert!(is_symlink(&target_dir.join(link)), "{link} should be kept");
+    }
+}
