@@ -44,6 +44,9 @@ pub enum StowError {
     #[error("package not found: {0}")]
     PackageNotFound(String),
 
+    #[error("invalid package name: '{0}' (must be inside the stow directory, without '.' or '..')")]
+    InvalidPackageName(String),
+
     #[error("invalid regex pattern: {0}")]
     InvalidPattern(#[from] regex::Error),
 

@@ -1,5 +1,5 @@
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use tempfile::TempDir;
 
@@ -219,6 +219,112 @@ fn test_adopt_into_symlink_of_package_named_twice() {
     assert!(is_symlink(&target_file));
     assert_eq!(
         fs::read_to_string(&package_file).unwrap(),
+        "existing version"
+    );
+}
+
+/// Create a package, and files next to the stow directory, which is in the
+/// target as it is by default. Returns the config and the files.
+///
+/// The package holds no files, as those would be a conflict when the target is
+/// stowed into itself.
+fn adopt_config_in_target(tmp: &TempDir) -> (Config, [PathBuf; 2]) {
+    let config = Config {
+        target_dir: tmp.path().to_path_buf(),
+        ..adopt_config(tmp)
+    };
+    fs::create_dir_all(config.stow_dir.join("pkg/bin")).unwrap();
+    let files = [
+        tmp.path().join("notes.txt"),
+        tmp.path().join("dir/deep.txt"),
+    ];
+    for file in &files {
+        write_file(file, "contents");
+    }
+    (config, files)
+}
+
+fn assert_untouched(files: &[PathBuf]) {
+    for file in files {
+        assert!(!is_symlink(file), "{}", file.display());
+        assert_eq!(fs::read_to_string(file).unwrap(), "contents");
+    }
+}
+
+#[test]
+fn test_package_name_leading_out_of_stow_dir_is_refused() {
+    let tmp = TempDir::new().unwrap();
+    let (stow, files) = adopt_config_in_target(&tmp);
+    let absolute = tmp.path().to_str().unwrap();
+
+    for operation in [Operation::Stow, Operation::Unstow, Operation::Restow] {
+        let config = Config {
+            operation,
+            stow_dir: stow.stow_dir.clone(),
+            target_dir: stow.target_dir.clone(),
+            ..stow
+        };
+        for name in ["..", "../", "pkg/../..", absolute, ".", ""] {
+            // The valid package before it must not be stowed either.
+            let packages = ["pkg".to_string(), name.to_string()];
+            let result = run(&config, &packages, &empty_patterns());
+
+            assert!(
+                matches!(&result, Err(StowError::InvalidPackageName(n)) if n == name),
+                "{operation:?} {name:?}: {result:?}"
+            );
+            assert_untouched(&files);
+            assert!(!tmp.path().join("bin").exists());
+        }
+    }
+}
+
+/// Shell completion adds the slash.
+#[test]
+fn test_package_name_with_trailing_slash() {
+    let tmp = TempDir::new().unwrap();
+    let (config, _) = adopt_config_in_target(&tmp);
+
+    run(&config, &["pkg/".to_string()], &empty_patterns()).unwrap();
+
+    assert!(is_symlink(&tmp.path().join("bin")));
+}
+
+#[cfg(unix)]
+#[test]
+fn test_adopt_keeps_files_of_package_that_is_link_to_target() {
+    let tmp = TempDir::new().unwrap();
+    let config = adopt_config(&tmp);
+    let files = ["notes.txt", "dir/deep.txt"].map(|file| config.target_dir.join(file));
+    for file in &files {
+        write_file(file, "contents");
+    }
+    std::os::unix::fs::symlink("../target", config.stow_dir.join("link")).unwrap();
+
+    let result = run(&config, &["link".to_string()], &empty_patterns());
+
+    assert!(matches!(result, Err(StowError::Conflicts(_))));
+    assert_untouched(&files);
+}
+
+/// Replacing the link with the file it leads to loses nothing.
+#[cfg(unix)]
+#[test]
+fn test_adopt_file_that_package_links_to() {
+    let tmp = TempDir::new().unwrap();
+    let config = adopt_config(&tmp);
+    let package_file = config.stow_dir.join("pkg/file.txt");
+    let target_file = config.target_dir.join("file.txt");
+    write_file(&target_file, "existing version");
+    fs::create_dir_all(config.stow_dir.join("pkg")).unwrap();
+    std::os::unix::fs::symlink(&target_file, &package_file).unwrap();
+
+    run(&config, &["pkg".to_string()], &empty_patterns()).unwrap();
+
+    assert!(!is_symlink(&package_file));
+    assert!(is_symlink(&target_file));
+    assert_eq!(
+        fs::read_to_string(&target_file).unwrap(),
         "existing version"
     );
 }

@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::io::ErrorKind;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use crate::{
     Config, StowError,
@@ -215,6 +215,22 @@ impl StowPlan {
     }
 }
 
+/// Returns the resolved directory of `package`, whose name must not lead out of
+/// the stow directory.
+fn find_package_dir(package: &str, config: &Config) -> Result<PathBuf, StowError> {
+    let mut components = Path::new(package).components().peekable();
+    if components.peek().is_none() || !components.all(|c| matches!(c, Component::Normal(_))) {
+        return Err(StowError::InvalidPackageName(package.to_string()));
+    }
+    let package_dir = config.stow_dir.join(package);
+    if !package_dir.is_dir() {
+        return Err(StowError::PackageNotFound(package.to_string()));
+    }
+    // Canonicalize so relative symlink targets are computed correctly on
+    // platforms where temp/home dirs involve symlinks (e.g. /var → /private/var on macOS).
+    Ok(std::fs::canonicalize(&package_dir).unwrap_or(package_dir))
+}
+
 /// Add the actions for stowing a single package to `plan`.
 pub fn plan_stow(
     package: &str,
@@ -223,13 +239,7 @@ pub fn plan_stow(
     conflicts: &mut ConflictSet,
     plan: &mut StowPlan,
 ) -> Result<(), StowError> {
-    let package_dir = config.stow_dir.join(package);
-    if !package_dir.is_dir() {
-        return Err(StowError::PackageNotFound(package.to_string()));
-    }
-    // Canonicalize so relative symlink targets are computed correctly on
-    // platforms where temp/home dirs involve symlinks (e.g. /var → /private/var on macOS).
-    let package_dir = std::fs::canonicalize(&package_dir).unwrap_or(package_dir);
+    let package_dir = find_package_dir(package, config)?;
     let target_dir = std::fs::canonicalize(&config.target_dir).unwrap_or(config.target_dir.clone());
 
     plan_stow_dir(&package_dir, &target_dir, config, patterns, conflicts, plan)
@@ -289,6 +299,10 @@ fn plan_stow_dir(
     let in_stow_dir =
         !plan.unfolded.contains_key(dst_dir) && is_in_stow_dir(dst_dir, &config.stow_dir);
 
+    // A package that is a symlink may lead to the target itself. Adopting a file
+    // into itself would delete it.
+    let is_same_dir = canonical(src_dir) == canonical(dst_dir);
+
     for entry in entries {
         let entry = entry.map_err(|e| StowError::Io {
             path: src_dir.to_path_buf(),
@@ -334,6 +348,7 @@ fn plan_stow_dir(
             Existing::File
                 if !src_is_dir
                     && config.adopt
+                    && !is_same_dir
                     && dst_path.is_file()
                     && !is_in_stow_dir(&dst_path, &config.stow_dir) =>
             {
@@ -391,13 +406,7 @@ pub fn plan_unstow(
 ) -> Result<(), StowError> {
     let target_dir = std::fs::canonicalize(&config.target_dir).unwrap_or(config.target_dir.clone());
     for package in packages {
-        let package_dir = config.stow_dir.join(package);
-        if !package_dir.is_dir() {
-            return Err(StowError::PackageNotFound(package.to_string()));
-        }
-        // Canonicalize so symlink resolution works correctly on platforms where
-        // temp/home dirs involve symlinks (e.g. /var → /private/var on macOS).
-        let package_dir = std::fs::canonicalize(&package_dir).unwrap_or(package_dir);
+        let package_dir = find_package_dir(package, config)?;
         plan_unstow_dir(&package_dir, &target_dir, config, patterns, plan)?;
     }
     plan.remove_emptied_dirs(&target_dir);
