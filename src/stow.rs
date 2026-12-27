@@ -379,7 +379,11 @@ fn plan_stow_dir(
                     }
                 } else if patterns.should_defer(path_in_target) {
                     // defer: skip
-                } else if !src_is_dir && !in_stow_dir && patterns.should_override(path_in_target) {
+                } else if (!src_is_dir || is_gone(&owner))
+                    && !in_stow_dir
+                    && patterns.should_override(path_in_target)
+                {
+                    // A directory only replaces a link that leads nowhere.
                     plan.replace_link(src_path, dst_path);
                 } else {
                     conflicts.add(dst_path, ConflictKind::OwnedByOther { owner });

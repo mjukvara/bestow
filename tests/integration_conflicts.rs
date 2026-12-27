@@ -687,6 +687,45 @@ fn test_override_replaces_link_into_removed_package() {
 }
 
 #[test]
+fn test_override_replaces_link_to_directory_that_is_gone() {
+    let tmp = TempDir::new().unwrap();
+    let config = stow_config(&tmp);
+    let dir_a = config.stow_dir.join("pkgA/conf");
+    let target_dir = config.target_dir.join("conf");
+    write_file(&dir_a.join("a"), "a");
+    write_file(&config.stow_dir.join("pkgB/conf/b"), "b");
+    write_file(&config.stow_dir.join("pkgC/conf/c"), "c");
+    run(&config, &["pkgA".to_string()], &empty_patterns()).unwrap();
+    fs::remove_dir_all(dir_a).unwrap();
+
+    let packages = ["pkgB".to_string(), "pkgC".to_string()];
+    let result = run(&config, &packages, &empty_patterns());
+    assert!(matches!(result, Err(StowError::Conflicts(_))));
+
+    run(&config, &packages, &override_patterns("^conf$")).unwrap();
+
+    assert_eq!(fs::read_to_string(target_dir.join("b")).unwrap(), "b");
+    assert_eq!(fs::read_to_string(target_dir.join("c")).unwrap(), "c");
+}
+
+/// The file that the link leads to would no longer be in the target.
+#[test]
+fn test_override_does_not_replace_linked_file_with_directory() {
+    let tmp = TempDir::new().unwrap();
+    let config = stow_config(&tmp);
+    let target_file = config.target_dir.join("conf");
+    write_file(&config.stow_dir.join("pkgA/conf"), "conf from pkgA");
+    write_file(&config.stow_dir.join("pkgB/conf/file"), "file");
+    run(&config, &["pkgA".to_string()], &empty_patterns()).unwrap();
+
+    let patterns = override_patterns("^conf$");
+    let result = run(&config, &["pkgB".to_string()], &patterns);
+
+    assert!(matches!(result, Err(StowError::Conflicts(_))));
+    assert_eq!(fs::read_to_string(target_file).unwrap(), "conf from pkgA");
+}
+
+#[test]
 fn test_link_into_removed_package_is_reported_as_owned() {
     let tmp = TempDir::new().unwrap();
     let config = stow_config(&tmp);
