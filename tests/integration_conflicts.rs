@@ -3,7 +3,12 @@ use std::path::Path;
 
 use tempfile::TempDir;
 
-use bestow::{Config, Operation, StowError, ignore::Patterns, run};
+use bestow::{
+    Config, Operation, StowError,
+    conflict::{Conflict, ConflictKind},
+    ignore::Patterns,
+    run,
+};
 
 fn make_config(stow_dir: &Path, target_dir: &Path) -> Config {
     Config {
@@ -444,6 +449,49 @@ fn test_override_replaces_link_to_file_gone_from_package() {
     run(&config, &["pkgB".to_string()], &override_patterns("file")).unwrap();
 
     assert_eq!(fs::read_to_string(&target_file).unwrap(), "from pkgB");
+}
+
+/// Stow `file.txt` from a package, and then remove that package.
+fn stow_and_remove_package(config: &Config) {
+    let package_dir = config.stow_dir.join("removed");
+    write_file(&package_dir.join("file.txt"), "from removed package");
+    run(config, &["removed".to_string()], &empty_patterns()).unwrap();
+    fs::remove_dir_all(package_dir).unwrap();
+}
+
+#[test]
+fn test_override_replaces_link_into_removed_package() {
+    let tmp = TempDir::new().unwrap();
+    let config = stow_config(&tmp);
+    stow_and_remove_package(&config);
+    write_file(&config.stow_dir.join("pkg/file.txt"), "from pkg");
+
+    run(&config, &["pkg".to_string()], &override_patterns("file")).unwrap();
+
+    let target_file = config.target_dir.join("file.txt");
+    assert_eq!(fs::read_to_string(target_file).unwrap(), "from pkg");
+}
+
+#[test]
+fn test_link_into_removed_package_is_reported_as_owned() {
+    let tmp = TempDir::new().unwrap();
+    let config = stow_config(&tmp);
+    stow_and_remove_package(&config);
+    write_file(&config.stow_dir.join("pkg/file.txt"), "from pkg");
+
+    let result = run(&config, &["pkg".to_string()], &empty_patterns());
+
+    let Err(StowError::Conflicts(conflicts)) = result else {
+        panic!("expected a conflict, got {result:?}");
+    };
+    assert!(matches!(
+        conflicts.conflicts[..],
+        [Conflict {
+            kind: ConflictKind::OwnedByOther { .. },
+            ..
+        }]
+    ));
+    assert!(is_symlink(&config.target_dir.join("file.txt")));
 }
 
 #[cfg(unix)]

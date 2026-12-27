@@ -1,4 +1,4 @@
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use crate::StowError;
 
@@ -91,7 +91,43 @@ pub fn link_destination(path: &Path, stow_dir: &Path) -> Result<PathBuf, StowErr
     Ok(canonical(&named))
 }
 
-/// Resolve all symlinks in `path`, or return it as it is if it does not exist.
+/// Resolve all symlinks in `path`. What does not exist is kept by name, below
+/// the resolved path of the nearest parent that does.
 pub fn canonical(path: &Path) -> PathBuf {
-    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+    let nearest_existing = path.ancestors().find_map(|ancestor| {
+        let resolved = std::fs::canonicalize(ancestor).ok()?;
+        Some((resolved, path.strip_prefix(ancestor).ok()?))
+    });
+    let Some((mut resolved, missing)) = nearest_existing else {
+        return path.to_path_buf();
+    };
+    for component in missing.components() {
+        // Keeping `..` would make a path that leads out of a directory look
+        // like one inside it.
+        if component == Component::ParentDir {
+            resolved.pop();
+        } else {
+            resolved.push(component);
+        }
+    }
+    resolved
+}
+
+#[cfg(test)]
+mod tests {
+    use tempfile::TempDir;
+
+    use super::*;
+
+    #[test]
+    fn canonical_resolves_parents_of_missing_path() {
+        let tmp = TempDir::new().unwrap();
+        let root = std::fs::canonicalize(tmp.path()).unwrap();
+        std::fs::create_dir(root.join("dir")).unwrap();
+
+        let resolve = |path: &str| canonical(&tmp.path().join(path));
+
+        assert_eq!(resolve("dir/../gone/file"), root.join("gone/file"));
+        assert_eq!(resolve("dir/gone/../../file"), root.join("file"));
+    }
 }
