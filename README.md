@@ -34,9 +34,11 @@ Packages are subdirectories inside the stow directory. By default, bestow stows 
 | `-n`, `--no` | Dry run: simulate without making changes |
 | `--adopt` | Move existing target files into the package before stowing |
 | `--ignore <REGEX>` | Ignore files matching REGEX pattern (can be repeated) |
-| `--defer <REGEX>` | Skip conflicts with already-stowed packages matching REGEX |
+| `--defer <REGEX>` | Skip conflicts at paths matching REGEX |
 | `--override <REGEX>` | Replace links at paths matching REGEX that other packages own |
 | `-v`, `--verbose` | Verbose output (repeat for more: `-vv`) |
+
+`--defer` and `--override` match either the path relative to the target directory, such as `bin/tool`, or the file name alone. The path has `/` between its parts on Windows too.
 
 ### Example
 

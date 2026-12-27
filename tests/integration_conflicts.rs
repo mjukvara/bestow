@@ -524,6 +524,90 @@ fn test_defer_skips_directory_blocked_by_linked_file() {
     );
 }
 
+/// Stow pkgA with the same file name in two directories, and add a pkgB that has
+/// both files too.
+fn stow_same_name_in_two_dirs(config: &Config) {
+    for package in ["pkgA", "pkgB"] {
+        for dir in ["bin", "lib"] {
+            write_file(&config.stow_dir.join(package).join(dir).join("x"), package);
+        }
+    }
+    run(config, &["pkgA".to_string()], &empty_patterns()).unwrap();
+}
+
+fn assert_only_conflict(result: Result<(), StowError>, path: &Path) {
+    let Err(StowError::Conflicts(set)) = result else {
+        panic!("expected a conflict, got: {result:?}");
+    };
+    let paths: Vec<_> = set.conflicts.iter().map(|c| c.target.as_path()).collect();
+    assert_eq!(paths, [path]);
+}
+
+#[test]
+fn test_override_matches_path_in_target() {
+    let tmp = TempDir::new().unwrap();
+    let config = stow_config(&tmp);
+    let target_dir = fs::canonicalize(&config.target_dir).unwrap();
+    let pkg_b = ["pkgB".to_string()];
+    stow_same_name_in_two_dirs(&config);
+
+    let result = run(&config, &pkg_b, &override_patterns("^bin/x$"));
+    assert_only_conflict(result, &target_dir.join("lib/x"));
+
+    run(&config, &pkg_b, &override_patterns("^(bin|lib)/x$")).unwrap();
+    for path in ["bin/x", "lib/x"] {
+        assert_eq!(fs::read_to_string(target_dir.join(path)).unwrap(), "pkgB");
+    }
+}
+
+#[test]
+fn test_defer_matches_path_in_target() {
+    let tmp = TempDir::new().unwrap();
+    let config = stow_config(&tmp);
+    let target_dir = fs::canonicalize(&config.target_dir).unwrap();
+    let pkg_b = ["pkgB".to_string()];
+    let defer = |regex: &str| Patterns::new(&[], &[regex.to_string()], &[]).unwrap();
+    stow_same_name_in_two_dirs(&config);
+
+    let result = run(&config, &pkg_b, &defer("bin/"));
+    assert_only_conflict(result, &target_dir.join("lib/x"));
+
+    run(&config, &pkg_b, &defer("^(bin|lib)/")).unwrap();
+    for path in ["bin/x", "lib/x"] {
+        assert_eq!(fs::read_to_string(target_dir.join(path)).unwrap(), "pkgA");
+    }
+}
+
+#[test]
+fn test_override_matches_name_in_any_directory() {
+    let tmp = TempDir::new().unwrap();
+    let config = stow_config(&tmp);
+    stow_same_name_in_two_dirs(&config);
+
+    run(&config, &["pkgB".to_string()], &override_patterns("^x$")).unwrap();
+
+    for path in ["bin/x", "lib/x"] {
+        let content = fs::read_to_string(config.target_dir.join(path)).unwrap();
+        assert_eq!(content, "pkgB");
+    }
+}
+
+/// Where the target directory itself is does not matter.
+#[test]
+fn test_override_does_not_match_path_of_target() {
+    let tmp = TempDir::new().unwrap();
+    let config = stow_config(&tmp);
+    let target_name = config.target_dir.file_name().unwrap().to_str().unwrap();
+    write_file(&config.stow_dir.join("pkgA/x"), "pkgA");
+    write_file(&config.stow_dir.join("pkgB/x"), "pkgB");
+    run(&config, &["pkgA".to_string()], &empty_patterns()).unwrap();
+
+    let patterns = override_patterns(target_name);
+    let result = run(&config, &["pkgB".to_string()], &patterns);
+
+    assert!(matches!(result, Err(StowError::Conflicts(_))));
+}
+
 #[test]
 fn test_override_reports_regular_file() {
     let tmp = TempDir::new().unwrap();

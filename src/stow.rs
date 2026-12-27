@@ -252,7 +252,15 @@ pub fn plan_stow(
     let package_dir = find_package_dir(package, config)?;
     let target_dir = std::fs::canonicalize(&config.target_dir).unwrap_or(config.target_dir.clone());
 
-    plan_stow_dir(&package_dir, &target_dir, config, patterns, conflicts, plan)
+    plan_stow_dir(
+        &package_dir,
+        &target_dir,
+        &target_dir,
+        config,
+        patterns,
+        conflicts,
+        plan,
+    )
 }
 
 /// What is at a path in the target when the planned actions reach it.
@@ -288,9 +296,11 @@ impl Existing {
     }
 }
 
-/// Plan stowing the entries of `src_dir` into `dst_dir`.
+/// Plan stowing the entries of `src_dir` into `dst_dir`, a directory in
+/// `target_dir` or that directory itself.
 fn plan_stow_dir(
     src_dir: &Path,
+    target_dir: &Path,
     dst_dir: &Path,
     config: &Config,
     patterns: &Patterns,
@@ -325,6 +335,9 @@ fn plan_stow_dir(
         }
 
         let dst_path = dst_dir.join(entry.file_name());
+        let path_in_target = dst_path
+            .strip_prefix(target_dir)
+            .expect("`dst_dir` is in `target_dir`");
         let existing = plan.existing_at(&dst_path, &config.stow_dir)?;
 
         let src_is_dir = src_path.is_dir() && !is_symlink(&src_path);
@@ -344,20 +357,22 @@ fn plan_stow_dir(
                     // directory that no package's links lead unstowing to.
                     if has_entries_to_stow(&src_path, patterns)? {
                         plan.unfold(dst_path.clone(), owner_dir);
-                        plan_stow_dir(&src_path, &dst_path, config, patterns, conflicts, plan)?;
+                        plan_stow_dir(
+                            &src_path, target_dir, &dst_path, config, patterns, conflicts, plan,
+                        )?;
                     }
-                } else if patterns.should_defer(&dst_path) {
+                } else if patterns.should_defer(path_in_target) {
                     // defer: skip
-                } else if !src_is_dir && !in_stow_dir && patterns.should_override(&dst_path) {
+                } else if !src_is_dir && !in_stow_dir && patterns.should_override(path_in_target) {
                     plan.replace_link(src_path, dst_path);
                 } else {
                     conflicts.add(dst_path, ConflictKind::OwnedByOther { owner });
                 }
             }
-            Existing::Dir if src_is_dir => {
-                plan_stow_dir(&src_path, &dst_path, config, patterns, conflicts, plan)?
-            }
-            _ if patterns.should_defer(&dst_path) => {}
+            Existing::Dir if src_is_dir => plan_stow_dir(
+                &src_path, target_dir, &dst_path, config, patterns, conflicts, plan,
+            )?,
+            _ if patterns.should_defer(path_in_target) => {}
             Existing::File
                 if !src_is_dir
                     && config.adopt

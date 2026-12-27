@@ -43,7 +43,7 @@ pub struct Cli {
     #[arg(long, value_name = "REGEX", action = clap::ArgAction::Append)]
     pub ignore: Vec<String>,
 
-    /// Skip conflicts with already-stowed packages matching REGEX
+    /// Skip conflicts at paths matching REGEX
     #[arg(long, value_name = "REGEX", action = clap::ArgAction::Append)]
     pub defer: Vec<String>,
 

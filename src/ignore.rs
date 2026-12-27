@@ -58,19 +58,25 @@ impl Patterns {
         self.ignore.iter().any(|re| re.is_match(name))
     }
 
+    /// `path` is relative to the target directory.
     pub fn should_defer(&self, path: &Path) -> bool {
-        let name = path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or_default();
-        self.defer.iter().any(|re| re.is_match(name))
+        matches_path_or_name(&self.defer, path)
     }
 
+    /// `path` is relative to the target directory.
     pub fn should_override(&self, path: &Path) -> bool {
-        let name = path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or_default();
-        self.override_.iter().any(|re| re.is_match(name))
+        matches_path_or_name(&self.override_, path)
     }
+}
+
+/// Returns true if any pattern matches `path`, with `/` between its parts on
+/// every platform, or its last part alone, so that `^name$` matches in any
+/// directory.
+fn matches_path_or_name(patterns: &[Regex], path: &Path) -> bool {
+    let parts: Vec<_> = path.iter().map(|part| part.to_string_lossy()).collect();
+    let name = parts.last().map(|name| name.as_ref()).unwrap_or_default();
+    let path = parts.join("/");
+    patterns
+        .iter()
+        .any(|re| re.is_match(&path) || re.is_match(name))
 }
