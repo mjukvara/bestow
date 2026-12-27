@@ -1,7 +1,10 @@
 use std::path::PathBuf;
 use std::process;
 
-use bestow::{Config, Operation, StowError, cli::Cli, ignore::Patterns, run, stow::package_path};
+use bestow::{
+    Config, Operation, StowError, cli::Cli, ignore::Patterns, run, stow::package_path,
+    symlink::canonical,
+};
 use clap::Parser;
 
 fn main() {
@@ -18,13 +21,8 @@ fn main() {
             .map(PathBuf::from)
             .expect("stow dir has no parent")
     });
-    let target_dir = if target_dir.exists() {
-        target_dir
-            .canonicalize()
-            .unwrap_or_else(|_| target_dir.clone())
-    } else {
-        target_dir
-    };
+    // It may not exist yet, but its parents still have to be resolved.
+    let target_dir = canonical(&target_dir);
 
     // Determine operation (default: stow)
     let operation = if cli.restow {

@@ -5,7 +5,7 @@ use std::process::Command;
 
 use tempfile::TempDir;
 
-use bestow::{Config, Operation, StowError, ignore::Patterns, run};
+use bestow::{Config, Operation, StowError, ignore::Patterns, run, symlink::create_symlink};
 
 fn make_config(stow_dir: &Path, target_dir: &Path, op: Operation) -> Config {
     Config {
@@ -681,6 +681,49 @@ fn test_restow_directories_differing_in_case() {
 #[test]
 fn test_restow_unstowed_directories_differing_in_case() {
     check_directories_differing_in_case(Operation::Restow, &[]);
+}
+
+/// Stow into `target_dir`, which does not exist yet, then stow again and unstow.
+fn check_new_target_directory(stow_dir: &Path, target_dir: &Path) {
+    write_file(&stow_dir.join("pkg/.vimrc"), "vimrc");
+    write_file(&stow_dir.join("pkg/dir/file"), "file");
+    let run_operation = |op| {
+        let config = make_config(stow_dir, target_dir, op);
+        run(&config, &["pkg".to_string()], &empty_patterns()).unwrap();
+    };
+
+    run_operation(Operation::Stow);
+
+    let read = |path: &str| fs::read_to_string(target_dir.join(path)).unwrap();
+    assert_eq!(read(".vimrc"), "vimrc");
+    assert_eq!(read("dir/file"), "file");
+
+    let links = list_links(target_dir);
+    run_operation(Operation::Stow);
+    assert_eq!(list_links(target_dir), links);
+
+    run_operation(Operation::Unstow);
+    assert_eq!(list_tree(target_dir), BTreeSet::new());
+}
+
+#[test]
+fn test_new_target_directory_below_symlink() {
+    let tmp = TempDir::new().unwrap();
+    let link = tmp.path().join("link");
+    // Windows does not follow links with `/` in them.
+    let real: PathBuf = ["real", "deep", "er"].iter().collect();
+    fs::create_dir_all(tmp.path().join(&real)).unwrap();
+    create_symlink(&real, &link).unwrap();
+
+    check_new_target_directory(&tmp.path().join("stow"), &link.join("new"));
+}
+
+#[test]
+fn test_new_target_directory_with_parent_component() {
+    let tmp = TempDir::new().unwrap();
+    fs::create_dir(tmp.path().join("dir")).unwrap();
+
+    check_new_target_directory(&tmp.path().join("stow"), &tmp.path().join("dir/../new"));
 }
 
 #[test]

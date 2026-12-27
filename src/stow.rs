@@ -258,7 +258,7 @@ pub fn plan_stow(
     plan: &mut StowPlan,
 ) -> Result<(), StowError> {
     let package_dir = find_package_dir(package, config)?;
-    let target_dir = std::fs::canonicalize(&config.target_dir).unwrap_or(config.target_dir.clone());
+    let target_dir = canonical(&config.target_dir);
 
     plan_stow_dir(
         &package_dir,
@@ -440,7 +440,7 @@ pub fn plan_unstow(
     patterns: &Patterns,
     plan: &mut StowPlan,
 ) -> Result<(), StowError> {
-    let target_dir = std::fs::canonicalize(&config.target_dir).unwrap_or(config.target_dir.clone());
+    let target_dir = canonical(&config.target_dir);
     for package in packages {
         let package_dir = find_package_dir(package, config)?;
         plan_unstow_dir(
