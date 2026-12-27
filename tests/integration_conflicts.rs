@@ -779,3 +779,92 @@ fn test_override_reports_file_blocking_directory() {
         "existing version"
     );
 }
+
+/// Create a package `shell` with `file` at the path of the stow directory in the
+/// target, and a package `q`. Returns a config whose target holds the stow
+/// directory, and the path that `file` has in there.
+fn config_with_package_over_stow_dir(tmp: &TempDir, file: &str) -> (Config, PathBuf) {
+    let config = Config {
+        target_dir: tmp.path().to_path_buf(),
+        ..stow_config(tmp)
+    };
+    write_file(&config.stow_dir.join("shell/stow").join(file), "from shell");
+    write_file(&config.stow_dir.join("q/bin/tool"), "from q");
+    let path = fs::canonicalize(&config.stow_dir).unwrap().join(file);
+    (config, path)
+}
+
+#[test]
+fn test_no_links_are_made_in_stow_dir() {
+    for (file, conflict) in [("q/bin/extra", "q/bin/extra"), ("new/file", "new")] {
+        let tmp = TempDir::new().unwrap();
+        let (config, _) = config_with_package_over_stow_dir(&tmp, file);
+        let conflict = fs::canonicalize(&config.stow_dir).unwrap().join(conflict);
+        let shell = ["shell".to_string()];
+
+        let result = run(&config, &shell, &empty_patterns());
+
+        assert_only_conflict(result, &conflict);
+        assert!(conflict.symlink_metadata().is_err(), "{file}");
+
+        let defer = Patterns::new(&[], &["^stow/".to_string()], &[]).unwrap();
+        run(&config, &shell, &defer).unwrap();
+        assert!(conflict.symlink_metadata().is_err(), "{file}");
+    }
+}
+
+#[test]
+fn test_links_are_made_in_target_inside_stow_dir() {
+    let tmp = TempDir::new().unwrap();
+    let mut config = stow_config(&tmp);
+    config.target_dir = config.stow_dir.join("out");
+    fs::create_dir_all(config.target_dir.join("lib")).unwrap();
+    write_file(&config.stow_dir.join("p/bin/one"), "one");
+    write_file(&config.stow_dir.join("p/lib/deep"), "deep");
+    write_file(&config.stow_dir.join("q/bin/two"), "two");
+
+    // The second package unfolds the first one's directory.
+    for package in ["p", "q"] {
+        run(&config, &[package.to_string()], &empty_patterns()).unwrap();
+    }
+
+    for link in ["bin/one", "bin/two", "lib/deep"] {
+        assert!(is_symlink(&config.target_dir.join(link)), "{link}");
+    }
+}
+
+#[test]
+fn test_adopt_leaves_files_in_stow_dir() {
+    let tmp = TempDir::new().unwrap();
+    let (mut config, tool) = config_with_package_over_stow_dir(&tmp, "q/bin/tool");
+    config.adopt = true;
+
+    let result = run(&config, &["shell".to_string()], &empty_patterns());
+
+    assert_only_conflict(result, &tool);
+    assert!(!is_symlink(&tool));
+    assert_eq!(fs::read_to_string(&tool).unwrap(), "from q");
+    let in_shell = config.stow_dir.join("shell/stow/q/bin/tool");
+    assert_eq!(fs::read_to_string(in_shell).unwrap(), "from shell");
+}
+
+/// A symlink in a package looks like another package's link.
+#[cfg(unix)]
+#[test]
+fn test_links_in_stow_dir_are_not_replaced() {
+    // The first would be replaced, and the second unfolded.
+    for (file, link, leads_to) in [
+        ("q/link", "q/link", "bin/tool"),
+        ("q/dir/x", "q/dir", "bin"),
+    ] {
+        let tmp = TempDir::new().unwrap();
+        let (config, _) = config_with_package_over_stow_dir(&tmp, file);
+        let link = fs::canonicalize(&config.stow_dir).unwrap().join(link);
+        std::os::unix::fs::symlink(leads_to, &link).unwrap();
+
+        let result = run(&config, &["shell".to_string()], &override_patterns(""));
+
+        assert_only_conflict(result, &link);
+        assert_eq!(fs::read_link(&link).unwrap(), Path::new(leads_to));
+    }
+}

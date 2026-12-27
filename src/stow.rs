@@ -332,6 +332,10 @@ fn plan_stow_dir(
     let in_stow_dir =
         !plan.unfolded.contains_key(dst_dir) && is_in_stow_dir(dst_dir, &config.stow_dir);
 
+    // A target that is itself in the stow directory was chosen by the user, so
+    // links are made there.
+    let would_change_package = in_stow_dir && !is_in_stow_dir(target_dir, &config.stow_dir);
+
     // A package that is a symlink may lead to the target itself. Adopting a file
     // into itself would delete it.
     let is_same_dir = canonical(src_dir) == canonical(dst_dir);
@@ -359,11 +363,12 @@ fn plan_stow_dir(
 
         match existing {
             // A directory is folded: a single link represents the entire subtree.
-            Existing::Nothing => plan.link(src_path, dst_path),
+            Existing::Nothing if !would_change_package => plan.link(src_path, dst_path),
             Existing::Link(owner) if owner.starts_with(&stow_dir) => {
                 if leads_to_package_path(&owner, &src_path, &stow_dir) {
                     // Already stowed
                 } else if src_is_dir
+                    && !would_change_package
                     && owner.is_dir()
                     && !is_symlink(&owner)
                     && let Some(owner_dir) = resolve_in_stow_dir(&owner, &stow_dir)
@@ -396,6 +401,7 @@ fn plan_stow_dir(
                 &src_path, target_dir, &dst_path, config, patterns, conflicts, plan,
             )?,
             _ if patterns.should_defer(path_in_target) => {}
+            Existing::Nothing => conflicts.add(dst_path, ConflictKind::InStowDir),
             Existing::File
                 if !src_is_dir
                     && config.adopt

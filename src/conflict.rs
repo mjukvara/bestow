@@ -8,6 +8,8 @@ pub enum ConflictKind {
     ExistingFile,
     #[error("target is a symlink owned by a different stowed package")]
     OwnedByOther { owner: PathBuf },
+    #[error("target is inside the stow directory, where a link would change a package")]
+    InStowDir,
 }
 
 #[derive(Debug)]
