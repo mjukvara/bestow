@@ -39,7 +39,7 @@ pub struct Cli {
     #[arg(long)]
     pub adopt: bool,
 
-    /// Ignore files matching REGEX pattern (can be repeated)
+    /// Ignore files at paths matching REGEX (can be repeated)
     #[arg(long, value_name = "REGEX", action = clap::ArgAction::Append)]
     pub ignore: Vec<String>,
 

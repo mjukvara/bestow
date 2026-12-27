@@ -21,6 +21,7 @@ static BUILTIN_IGNORE: &[&str] = &[
 static BUILTIN_IGNORE_AT_TOP: &[&str] = &[r"^README", r"^LICENSE", r"^COPYING$", r"^\.gitignore$"];
 
 pub struct Patterns {
+    pub builtin_ignore: Vec<Regex>,
     pub ignore: Vec<Regex>,
     pub ignore_at_top: Vec<Regex>,
     pub defer: Vec<Regex>,
@@ -33,13 +34,14 @@ impl Patterns {
         defer: &[String],
         override_: &[String],
     ) -> Result<Self, regex::Error> {
-        let mut ignore_pats: Vec<Regex> = BUILTIN_IGNORE
+        let builtin_ignore_pats = BUILTIN_IGNORE
             .iter()
             .map(|p| Regex::new(p))
             .collect::<Result<_, _>>()?;
-        for pat in ignore {
-            ignore_pats.push(Regex::new(pat)?);
-        }
+        let ignore_pats = ignore
+            .iter()
+            .map(|p| Regex::new(p))
+            .collect::<Result<_, _>>()?;
         let ignore_at_top_pats = BUILTIN_IGNORE_AT_TOP
             .iter()
             .map(|p| Regex::new(p))
@@ -53,6 +55,7 @@ impl Patterns {
             .map(|p| Regex::new(p))
             .collect::<Result<_, _>>()?;
         Ok(Self {
+            builtin_ignore: builtin_ignore_pats,
             ignore: ignore_pats,
             ignore_at_top: ignore_at_top_pats,
             defer: defer_pats,
@@ -60,8 +63,10 @@ impl Patterns {
         })
     }
 
+    /// `path` is relative to the target directory, which is also where the file is
+    /// in its package. The built-in patterns are only for names.
     pub fn should_ignore(&self, path: &Path) -> bool {
-        matches_name(&self.ignore, path)
+        matches_name(&self.builtin_ignore, path) || matches_path_or_name(&self.ignore, path)
     }
 
     /// Returns true if `path`, in the top directory of a package, should not be

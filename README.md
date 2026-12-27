@@ -33,12 +33,14 @@ Packages are subdirectories inside the stow directory. By default, bestow stows 
 | `-R`, `--restow` | Restow packages (unstow then stow) |
 | `-n`, `--no` | Dry run: simulate without making changes |
 | `--adopt` | Move existing target files into the package before stowing |
-| `--ignore <REGEX>` | Ignore files matching REGEX pattern (can be repeated) |
+| `--ignore <REGEX>` | Ignore files at paths matching REGEX (can be repeated) |
 | `--defer <REGEX>` | Skip conflicts at paths matching REGEX |
 | `--override <REGEX>` | Replace links at paths matching REGEX that other packages own |
 | `-v`, `--verbose` | Verbose output (repeat for more: `-vv`) |
 
-`--defer` and `--override` match either the path relative to the target directory, such as `bin/tool`, or the file name alone. The path has `/` between its parts on Windows too.
+`--ignore`, `--defer` and `--override` match either the path relative to the target directory, such as `bin/tool`, or the file name alone. That is also the path from the top of the package. It has `/` between its parts on Windows too.
+
+An ignored file gets no link of its own, but when bestow links the directory it is in as a whole, it can still be reached through that link.
 
 Like GNU Stow, bestow does not link files about the package itself: `.gitignore`, `COPYING`, and names that start with `README` or `LICENSE`, at the top of a package. Further down in a package, bestow does link them, including `.gitignore`, which GNU Stow skips everywhere. `-D` and `-R` remove links to the skipped files, whether an earlier version or you made them.
 

@@ -293,6 +293,56 @@ fn test_unfolding_skips_ignored_files() {
     assert_eq!(links, ["d/a", "d/b"]);
 }
 
+#[test]
+fn test_unfolding_skips_ignored_paths() {
+    let files = ["p/d/a", "p/d/x", "p/d/e/x", "p/x", "q/d/b", "q/d/e/c"];
+    let patterns = Patterns::new(&["^d/x$".to_string()], &[], &[]).unwrap();
+
+    let links = stow_and_unstow_both(&files, &patterns);
+
+    assert_eq!(links, ["d/a", "d/b", "d/e/c", "d/e/x", "x"]);
+}
+
+#[test]
+fn test_directories_with_only_ignored_paths_stay_folded() {
+    let files = ["p/d/e/a", "q/d/e/b"];
+    let patterns = Patterns::new(&["^d/e/b$".to_string()], &[], &[]).unwrap();
+
+    let links = stow_and_unstow_both(&files, &patterns);
+
+    assert_eq!(links, ["d/e"]);
+}
+
+/// Neither the link to a file that is still in the package nor the one to a file
+/// that is gone is removed.
+#[test]
+fn test_unstow_keeps_links_at_ignored_paths() {
+    let tmp = TempDir::new().unwrap();
+    let stow_dir = tmp.path().join("stow");
+    let target_dir = tmp.path().join("target");
+    for dir in ["bin", "lib"] {
+        fs::create_dir_all(target_dir.join(dir)).unwrap();
+        for file in ["file", "gone"] {
+            write_file(&stow_dir.join("p").join(dir).join(file), "content");
+        }
+    }
+    let packages = ["p".to_string()];
+    let config = make_config(&stow_dir, &target_dir, Operation::Stow);
+    run(&config, &packages, &empty_patterns()).unwrap();
+    for dir in ["bin", "lib"] {
+        fs::remove_file(stow_dir.join("p").join(dir).join("gone")).unwrap();
+    }
+
+    let patterns = Patterns::new(&["^bin/(file|gone)$".to_string()], &[], &[]).unwrap();
+    let config = make_config(&stow_dir, &target_dir, Operation::Unstow);
+    run(&config, &packages, &patterns).unwrap();
+
+    let mut links = Vec::new();
+    list_links(&target_dir, "", &mut links);
+    links.sort();
+    assert_eq!(links, ["bin/file", "bin/gone"]);
+}
+
 /// Unfolding `d/e` would leave an empty directory there.
 #[test]
 fn test_directories_with_only_ignored_files_stay_folded() {

@@ -795,6 +795,55 @@ fn test_ignore_pattern() {
 }
 
 #[test]
+fn test_ignore_matches_path_in_package() {
+    let tmp = TempDir::new().unwrap();
+    let stow_dir = tmp.path().join("stow");
+    let target_dir = tmp.path().join("target");
+    // Real directories, so that what is in them is linked one by one
+    for dir in ["bin", "lib", ".config/app"] {
+        fs::create_dir_all(target_dir.join(dir)).unwrap();
+    }
+    let ignored = ["bin/tool", ".config/app/secret"];
+    let stowed = ["bin/other", "lib/tool", ".config/app/settings", "secret"];
+    for file in ignored.iter().chain(&stowed) {
+        write_file(&stow_dir.join("pkg").join(file), "content");
+    }
+
+    let args = [
+        "--ignore",
+        "^bin/tool$",
+        "--ignore",
+        r"\.config/app/secret",
+        "pkg",
+    ];
+    let [dry, real] = dry_and_real_actions(&stow_dir, &target_dir, &args);
+
+    assert_eq!(dry, real);
+    for file in ignored {
+        assert!(!is_symlink(&target_dir.join(file)), "{file} is linked");
+    }
+    for file in stowed {
+        assert!(is_symlink(&target_dir.join(file)), "{file} is not linked");
+    }
+}
+
+/// The built-in pattern for Emacs' autosave files, `^#.*#$`, matches this path but
+/// not the name of the file or of its directory.
+#[test]
+fn test_builtin_ignore_patterns_do_not_match_paths() {
+    let tmp = TempDir::new().unwrap();
+    let stow_dir = tmp.path().join("stow");
+    let target_dir = tmp.path().join("target");
+    fs::create_dir_all(target_dir.join("#dir")).unwrap();
+    write_file(&stow_dir.join("pkg/#dir/file#"), "content");
+
+    let config = make_config(&stow_dir, &target_dir, Operation::Stow);
+    run(&config, &["pkg".to_string()], &empty_patterns()).unwrap();
+
+    assert!(is_symlink(&target_dir.join("#dir/file#")));
+}
+
+#[test]
 fn test_files_about_package_are_not_stowed() {
     let tmp = TempDir::new().unwrap();
     let stow_dir = tmp.path().join("stow");

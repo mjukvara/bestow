@@ -42,6 +42,8 @@ pub enum Action {
     /// except to ignored files.
     Unfold {
         dir: PathBuf,
+        /// `dir` relative to the target directory.
+        path_in_target: PathBuf,
         existing_link_target: PathBuf,
     },
 }
@@ -67,6 +69,7 @@ impl std::fmt::Display for Action {
             Action::Unfold {
                 dir,
                 existing_link_target,
+                ..
             } => write!(
                 f,
                 "unfold {} (was -> {})",
@@ -163,10 +166,12 @@ impl StowPlan {
         self.link(src, dst);
     }
 
-    /// Plan unfolding `dir`, a link to the directory `owner`.
-    fn unfold(&mut self, dir: PathBuf, owner: PathBuf) {
+    /// Plan unfolding `dir`, a link to the directory `owner`. `path_in_target` is
+    /// `dir` relative to the target directory.
+    fn unfold(&mut self, dir: PathBuf, path_in_target: PathBuf, owner: PathBuf) {
         self.actions.push(Action::Unfold {
             existing_link_target: relative_path(&dir, &owner),
+            path_in_target,
             dir: dir.clone(),
         });
         self.unfolded.insert(dir, owner);
@@ -339,17 +344,15 @@ fn plan_stow_dir(
             source: e,
         })?;
         let src_path = entry.path();
+        let dst_path = dst_dir.join(entry.file_name());
+        let path_in_target = path_in_target(&dst_path, target_dir);
 
-        if patterns.should_ignore(&src_path)
-            || (is_top_of_package && patterns.should_ignore_at_top(&src_path))
+        if patterns.should_ignore(path_in_target)
+            || (is_top_of_package && patterns.should_ignore_at_top(path_in_target))
         {
             continue;
         }
 
-        let dst_path = dst_dir.join(entry.file_name());
-        let path_in_target = dst_path
-            .strip_prefix(target_dir)
-            .expect("`dst_dir` is in `target_dir`");
         let existing = plan.existing_at(&dst_path, &config.stow_dir)?;
 
         let src_is_dir = src_path.is_dir() && !is_symlink(&src_path);
@@ -371,8 +374,8 @@ fn plan_stow_dir(
                     //
                     // With nothing to merge, unfolding could leave an empty
                     // directory that no package's links lead unstowing to.
-                    if has_entries_to_stow(&src_path, patterns)? {
-                        plan.unfold(dst_path.clone(), owner_dir);
+                    if has_entries_to_stow(&src_path, path_in_target, patterns)? {
+                        plan.unfold(dst_path.clone(), path_in_target.to_path_buf(), owner_dir);
                         plan_stow_dir(
                             &src_path, target_dir, &dst_path, config, patterns, conflicts, plan,
                         )?;
@@ -412,14 +415,26 @@ fn plan_stow_dir(
     Ok(())
 }
 
-/// Returns true if `dir` in a package has any entry that is not ignored.
-fn has_entries_to_stow(dir: &Path, patterns: &Patterns) -> Result<bool, StowError> {
+/// Returns `path`, which must be in `target_dir`, relative to that directory.
+fn path_in_target<'a>(path: &'a Path, target_dir: &Path) -> &'a Path {
+    path.strip_prefix(target_dir)
+        .expect("only paths in the target are planned")
+}
+
+/// Returns true if `dir` in a package, to be stowed at `path_in_target`, has any
+/// entry that is not ignored.
+fn has_entries_to_stow(
+    dir: &Path,
+    path_in_target: &Path,
+    patterns: &Patterns,
+) -> Result<bool, StowError> {
     let io_error = |source| StowError::Io {
         path: dir.to_path_buf(),
         source,
     };
     for entry in std::fs::read_dir(dir).map_err(io_error)? {
-        if !patterns.should_ignore(&entry.map_err(io_error)?.path()) {
+        let name = entry.map_err(io_error)?.file_name();
+        if !patterns.should_ignore(&path_in_target.join(name)) {
             return Ok(true);
         }
     }
@@ -459,6 +474,7 @@ pub fn plan_unstow(
             &package_dir,
             &package_dir,
             &target_dir,
+            &target_dir,
             config,
             patterns,
             plan,
@@ -469,10 +485,11 @@ pub fn plan_unstow(
 }
 
 /// Plan unstowing `src_dir`, a directory in the package at `package_dir`, from
-/// `dst_dir`.
+/// `dst_dir`, a directory in `target_dir` or that directory itself.
 fn plan_unstow_dir(
     package_dir: &Path,
     src_dir: &Path,
+    target_dir: &Path,
     dst_dir: &Path,
     config: &Config,
     patterns: &Patterns,
@@ -489,10 +506,10 @@ fn plan_unstow_dir(
             source: e,
         })?;
         let src_path = entry.path();
-        if patterns.should_ignore(&src_path) {
+        let dst_path = dst_dir.join(entry.file_name());
+        if patterns.should_ignore(path_in_target(&dst_path, target_dir)) {
             continue;
         }
-        let dst_path = dst_dir.join(entry.file_name());
 
         if is_symlink(&dst_path) {
             // Older versions linked to what a symlink in a package resolves to.
@@ -506,10 +523,18 @@ fn plan_unstow_dir(
                 plan.unlink(dst_path);
             }
         } else if src_path.is_dir() && !is_symlink(&src_path) && dst_path.is_dir() {
-            plan_unstow_dir(package_dir, &src_path, &dst_path, config, patterns, plan)?;
+            plan_unstow_dir(
+                package_dir,
+                &src_path,
+                target_dir,
+                &dst_path,
+                config,
+                patterns,
+                plan,
+            )?;
         }
     }
-    plan_unlink_gone(package_dir, dst_dir, config, patterns, plan);
+    plan_unlink_gone(package_dir, target_dir, dst_dir, config, patterns, plan);
     Ok(())
 }
 
@@ -542,10 +567,11 @@ fn destination_for_package(
     )
 }
 
-/// Plan removing the links in `dst_dir` that lead to files gone from the package
-/// at `package_dir`.
+/// Plan removing the links in `dst_dir`, a directory in `target_dir` or that
+/// directory itself, that lead to files gone from the package at `package_dir`.
 fn plan_unlink_gone(
     package_dir: &Path,
+    target_dir: &Path,
     dst_dir: &Path,
     config: &Config,
     patterns: &Patterns,
@@ -563,7 +589,7 @@ fn plan_unlink_gone(
     let stow_dir = canonical(&config.stow_dir);
 
     for path in entries.flatten().map(|entry| entry.path()) {
-        if !is_symlink(&path) || patterns.should_ignore(&path) {
+        if !is_symlink(&path) || patterns.should_ignore(path_in_target(&path, target_dir)) {
             continue;
         }
         let Ok(destination) = destination_for_package(&path, package_dir, &stow_dir) else {
@@ -630,6 +656,7 @@ pub fn execute_actions(
             } => move_file(target, package_file)?,
             Action::Unfold {
                 dir,
+                path_in_target,
                 existing_link_target,
             } => {
                 // Resolve the existing target dir, but keep the links in the
@@ -661,10 +688,10 @@ pub fn execute_actions(
                             path: abs_target.clone(),
                             source: e,
                         })?;
-                        let inner_src = entry.path();
-                        if patterns.should_ignore(&inner_src) {
+                        if patterns.should_ignore(&path_in_target.join(entry.file_name())) {
                             continue;
                         }
+                        let inner_src = entry.path();
                         let inner_dst = dir.join(entry.file_name());
                         let rel = relative_path(&inner_dst, &inner_src);
                         create_symlink(&rel, &inner_dst)?;
