@@ -40,6 +40,8 @@ Packages are subdirectories inside the stow directory. By default, bestow stows 
 
 `--defer` and `--override` match either the path relative to the target directory, such as `bin/tool`, or the file name alone. The path has `/` between its parts on Windows too.
 
+Like GNU Stow, bestow does not link files about the package itself: `.gitignore`, `COPYING`, and names that start with `README` or `LICENSE`, at the top of a package. Further down in a package, bestow does link them, including `.gitignore`, which GNU Stow skips everywhere. `-D` and `-R` remove links to the skipped files, whether an earlier version or you made them.
+
 ### Example
 
 Stow a `dotfiles` package from `~/stow` into `~`:

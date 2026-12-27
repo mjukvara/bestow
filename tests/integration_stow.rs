@@ -794,6 +794,43 @@ fn test_ignore_pattern() {
     assert!(!target_dir.join("skip.log").exists());
 }
 
+#[test]
+fn test_files_about_package_are_not_stowed() {
+    let tmp = TempDir::new().unwrap();
+    let stow_dir = tmp.path().join("stow");
+    let target_dir = tmp.path().join("target");
+    // A real directory, so that what is in it is linked one by one
+    fs::create_dir_all(target_dir.join("dir")).unwrap();
+    write_file(&target_dir.join("README.md"), "the user's own");
+
+    let skipped = ["README.md", "LICENSE-MIT", "COPYING", ".gitignore"];
+    let stowed = [
+        "COPYING.txt",
+        "MY-README",
+        "dir/README.md",
+        "dir/.gitignore",
+    ];
+    for file in skipped.iter().chain(&stowed) {
+        write_file(&stow_dir.join("p").join(file), "p");
+    }
+    // Two packages with a README do not conflict
+    write_file(&stow_dir.join("q/README.md"), "q");
+
+    let mut config = make_config(&stow_dir, &target_dir, Operation::Stow);
+    config.adopt = true;
+    let packages = ["p".to_string(), "q".to_string()];
+    run(&config, &packages, &empty_patterns()).unwrap();
+
+    for file in skipped {
+        assert!(!is_symlink(&target_dir.join(file)), "{file} is linked");
+    }
+    for file in stowed {
+        assert!(is_symlink(&target_dir.join(file)), "{file} is not linked");
+    }
+    let own = fs::read_to_string(target_dir.join("README.md")).unwrap();
+    assert_eq!(own, "the user's own");
+}
+
 /// The tests do not run from the target directory, so this also checks that the
 /// link's relative target is not looked up from the working directory.
 #[cfg(windows)]

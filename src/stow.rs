@@ -331,6 +331,8 @@ fn plan_stow_dir(
     // into itself would delete it.
     let is_same_dir = canonical(src_dir) == canonical(dst_dir);
 
+    let is_top_of_package = dst_dir == target_dir;
+
     for entry in entries {
         let entry = entry.map_err(|e| StowError::Io {
             path: src_dir.to_path_buf(),
@@ -338,7 +340,9 @@ fn plan_stow_dir(
         })?;
         let src_path = entry.path();
 
-        if patterns.should_ignore(&src_path) {
+        if patterns.should_ignore(&src_path)
+            || (is_top_of_package && patterns.should_ignore_at_top(&src_path))
+        {
             continue;
         }
 

@@ -492,3 +492,26 @@ fn test_unstow_package_that_leads_to_target_keeps_links() {
     assert!(is_symlink(&target_dir.join("link")));
     assert!(is_symlink(&target_dir.join("broken")));
 }
+
+/// Older versions stowed files about the package itself.
+#[test]
+fn test_old_links_to_files_about_package_are_removed() {
+    for (op, expected) in [
+        (Operation::Unstow, &[][..]),
+        (Operation::Restow, &["file"][..]),
+    ] {
+        let tmp = TempDir::new().unwrap();
+        let stow_dir = tmp.path().join("stow");
+        let target_dir = tmp.path().join("target");
+        fs::create_dir_all(&target_dir).unwrap();
+        for name in ["README.md", ".gitignore", "file"] {
+            write_file(&stow_dir.join("p").join(name), name);
+            let destination = Path::new("..").join("stow").join("p").join(name);
+            create_symlink(&destination, &target_dir.join(name)).unwrap();
+        }
+
+        run_operation(&stow_dir, &target_dir, op, &["p"]);
+
+        assert_eq!(sorted_links(&target_dir), expected);
+    }
+}

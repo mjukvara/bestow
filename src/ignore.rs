@@ -1,7 +1,7 @@
 use regex::Regex;
 use std::path::Path;
 
-/// Built-in ignore patterns matching GNU stow defaults.
+/// Built-in ignore patterns, based on GNU Stow's defaults.
 static BUILTIN_IGNORE: &[&str] = &[
     r"^RCS$",
     r"^CVS$",
@@ -16,8 +16,13 @@ static BUILTIN_IGNORE: &[&str] = &[
     r"^\.DS_Store$", // macOS metadata
 ];
 
+/// Files about the package itself, from GNU Stow's defaults. They are not
+/// stowed from the top directory of a package.
+static BUILTIN_IGNORE_AT_TOP: &[&str] = &[r"^README", r"^LICENSE", r"^COPYING$", r"^\.gitignore$"];
+
 pub struct Patterns {
     pub ignore: Vec<Regex>,
+    pub ignore_at_top: Vec<Regex>,
     pub defer: Vec<Regex>,
     pub override_: Vec<Regex>,
 }
@@ -35,6 +40,10 @@ impl Patterns {
         for pat in ignore {
             ignore_pats.push(Regex::new(pat)?);
         }
+        let ignore_at_top_pats = BUILTIN_IGNORE_AT_TOP
+            .iter()
+            .map(|p| Regex::new(p))
+            .collect::<Result<_, _>>()?;
         let defer_pats = defer
             .iter()
             .map(|p| Regex::new(p))
@@ -45,17 +54,20 @@ impl Patterns {
             .collect::<Result<_, _>>()?;
         Ok(Self {
             ignore: ignore_pats,
+            ignore_at_top: ignore_at_top_pats,
             defer: defer_pats,
             override_: override_pats,
         })
     }
 
     pub fn should_ignore(&self, path: &Path) -> bool {
-        let name = path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or_default();
-        self.ignore.iter().any(|re| re.is_match(name))
+        matches_name(&self.ignore, path)
+    }
+
+    /// Returns true if `path`, in the top directory of a package, should not be
+    /// stowed. Unstowing does not skip these, as earlier versions linked to them.
+    pub fn should_ignore_at_top(&self, path: &Path) -> bool {
+        matches_name(&self.ignore_at_top, path)
     }
 
     /// `path` is relative to the target directory.
@@ -67,6 +79,15 @@ impl Patterns {
     pub fn should_override(&self, path: &Path) -> bool {
         matches_path_or_name(&self.override_, path)
     }
+}
+
+/// Returns true if any pattern matches the last part of `path`.
+fn matches_name(patterns: &[Regex], path: &Path) -> bool {
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or_default();
+    patterns.iter().any(|re| re.is_match(name))
 }
 
 /// Returns true if any pattern matches `path`, with `/` between its parts on
