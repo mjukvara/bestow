@@ -397,6 +397,73 @@ fn test_restow_removes_links_to_files_gone_from_package() {
     );
 }
 
+#[test]
+fn test_links_in_directories_gone_from_package_are_removed() {
+    for (op, expected) in [
+        (Operation::Unstow, &[][..]),
+        (Operation::Restow, &["file", "replaced"][..]),
+    ] {
+        let tmp = TempDir::new().unwrap();
+        let stow_dir = tmp.path().join("stow");
+        let target_dir = tmp.path().join("target");
+        let package = stow_dir.join("p");
+        for file in ["file", "gone/a", "gone/sub/b", "replaced/c"] {
+            write_file(&package.join(file), "content");
+        }
+        // These exist, so the files in them are linked one by one
+        for dir in ["gone/sub", "replaced"] {
+            fs::create_dir_all(target_dir.join(dir)).unwrap();
+        }
+        run_operation(&stow_dir, &target_dir, Operation::Stow, &["p"]);
+        assert_eq!(
+            sorted_links(&target_dir),
+            ["file", "gone/a", "gone/sub/b", "replaced/c"]
+        );
+
+        for dir in ["gone", "replaced"] {
+            fs::remove_dir_all(package.join(dir)).unwrap();
+        }
+        write_file(&package.join("replaced"), "now a file");
+        run_operation(&stow_dir, &target_dir, op, &["p"]);
+
+        assert_eq!(sorted_links(&target_dir), expected);
+        assert_eq!(fs::read_dir(&target_dir).unwrap().count(), expected.len());
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn test_unstow_keeps_links_in_directories_not_in_package() {
+    use std::os::unix::fs::symlink;
+
+    let tmp = TempDir::new().unwrap();
+    // The target contains the stow directory
+    let target_dir = tmp.path();
+    let stow_dir = target_dir.join("stow");
+    write_file(&stow_dir.join("p/file"), "content");
+
+    let links = [
+        ("dir/outside", "gone"),
+        ("dir/similar-name", "../stow/p2/gone"),
+        ("dir/not-gone", "../stow/p/file"),
+        ("ignored~/link", "../stow/p/gone"),
+        ("stow/link", "p/gone"),
+        // Nothing in `unrelated` is the package's, so it is not searched further
+        ("unrelated/dir/link", "../../stow/p/gone"),
+    ];
+    for (link, destination) in links {
+        let link = target_dir.join(link);
+        fs::create_dir_all(link.parent().unwrap()).unwrap();
+        symlink(destination, link).unwrap();
+    }
+
+    run_operation(&stow_dir, target_dir, Operation::Unstow, &["p"]);
+
+    for (link, _) in links {
+        assert!(is_symlink(&target_dir.join(link)), "{link} should be kept");
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn test_unstow_keeps_other_broken_links() {

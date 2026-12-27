@@ -573,8 +573,14 @@ fn destination_for_package(
     )
 }
 
-/// Plan removing the links in `dst_dir`, a directory in `target_dir` or that
-/// directory itself, that lead to files gone from the package at `package_dir`.
+/// Plan removing the links in and near `dst_dir`, a directory in `target_dir` or
+/// that directory itself, that lead to files gone from the package at
+/// `package_dir`.
+///
+/// Links may also be left in a directory that is gone from the package. Finding
+/// all of those would take a walk of the whole target, which is often a home
+/// directory. This only looks in the directories directly in `dst_dir`, and
+/// further down from those that turn out to hold such links.
 fn plan_unlink_gone(
     package_dir: &Path,
     target_dir: &Path,
@@ -583,31 +589,58 @@ fn plan_unlink_gone(
     patterns: &Patterns,
     plan: &mut StowPlan,
 ) {
-    // Links in the stow directory are part of a package.
-    if is_in_stow_dir(dst_dir, &config.stow_dir) {
-        return;
-    }
-    // Most of what is here has nothing to do with bestow, so what cannot be read
-    // is no reason to fail.
-    let Ok(entries) = std::fs::read_dir(dst_dir) else {
-        return;
-    };
     let stow_dir = canonical(&config.stow_dir);
+    let mut dirs = vec![dst_dir.to_path_buf()];
 
-    for path in entries.flatten().map(|entry| entry.path()) {
-        if !is_symlink(&path) || patterns.should_ignore(path_in_target(&path, target_dir)) {
+    while let Some(dir) = dirs.pop() {
+        // Links in the stow directory are part of a package.
+        if is_in_stow_dir(&dir, &stow_dir) {
             continue;
         }
-        let Ok(destination) = destination_for_package(&path, package_dir, &stow_dir) else {
+        // Most of what is here has nothing to do with bestow, so what cannot be
+        // read is no reason to fail.
+        let Ok(entries) = std::fs::read_dir(&dir) else {
             continue;
         };
-        if destination.starts_with(&stow_dir)
-            && destination.starts_with(package_dir)
-            && is_gone(&destination)
-        {
-            plan.unlink(path);
+        let mut subdirs = Vec::new();
+        let mut has_gone_links = false;
+
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let path_in_target = path_in_target(&path, target_dir);
+            let Ok(file_type) = entry.file_type() else {
+                continue;
+            };
+            if patterns.should_ignore(path_in_target) {
+                continue;
+            }
+            if file_type.is_symlink() {
+                if leads_to_gone_file(&path, package_dir, &stow_dir) {
+                    plan.unlink(path);
+                    has_gone_links = true;
+                }
+            } else if file_type.is_dir() {
+                // Unstowing visits the directories that the package still has.
+                let src_path = package_dir.join(path_in_target);
+                if !src_path.is_dir() || is_symlink(&src_path) {
+                    subdirs.push(path);
+                }
+            }
+        }
+        if has_gone_links || dir == dst_dir {
+            dirs.append(&mut subdirs);
         }
     }
+}
+
+/// Returns true if the symlink at `path` leads to a file gone from the package at
+/// `package_dir`. `stow_dir` must be canonical.
+fn leads_to_gone_file(path: &Path, package_dir: &Path, stow_dir: &Path) -> bool {
+    destination_for_package(path, package_dir, stow_dir).is_ok_and(|destination| {
+        destination.starts_with(stow_dir)
+            && destination.starts_with(package_dir)
+            && is_gone(&destination)
+    })
 }
 
 /// Returns true if nothing is at `path`, not even a broken symlink. A path that we
