@@ -358,9 +358,13 @@ fn plan_stow_dir(
                     // Already stowed
                 } else if src_is_dir
                     && owner.is_dir()
+                    && !is_symlink(&owner)
                     && let Some(owner_dir) = resolve_in_stow_dir(&owner, &stow_dir)
                 {
                     // A different package owns this directory -- unfold and merge.
+                    // If it is a symlink in that package, unstowing would not
+                    // look for links to the files it leads to.
+                    //
                     // With nothing to merge, unfolding could leave an empty
                     // directory that no package's links lead unstowing to.
                     if has_entries_to_stow(&src_path, patterns)? {

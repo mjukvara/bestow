@@ -2,6 +2,7 @@ use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::slice;
 
 use tempfile::TempDir;
 
@@ -164,32 +165,50 @@ fn test_unfolding_nested_directories() {
     assert_eq!(list_tree(&stow_dir), stow_tree);
 }
 
-/// The directory to unfold in the target is a link in the first package too,
-/// which must stay as it is.
-#[cfg(unix)]
+/// A directory that is a symlink in its package cannot be merged with another
+/// package's: stowing again would conflict, and unstowing would leave links.
 #[test]
-fn test_unfolding_keeps_directory_link_in_package() {
+fn test_directory_link_in_package_is_not_unfolded() {
     let tmp = TempDir::new().unwrap();
     let stow_dir = tmp.path().join("stow");
     let target_dir = tmp.path().join("target");
     fs::create_dir_all(&target_dir).unwrap();
     write_file(&stow_dir.join("shared/d/one"), "one");
     write_file(&stow_dir.join("pkgA/a/b/other"), "other");
-    let link_a = stow_dir.join("pkgA/a/b/d");
-    let link_target = Path::new("../../../shared/d");
-    std::os::unix::fs::symlink(link_target, &link_a).unwrap();
+    let link_target: PathBuf = ["..", "..", "..", "shared", "d"].iter().collect();
+    create_symlink(&link_target, &stow_dir.join("pkgA/a/b/d")).unwrap();
     write_file(&stow_dir.join("pkgB/a/b/d/two"), "two");
     let stow_tree = list_tree(&stow_dir);
 
-    let config = make_config(&stow_dir, &target_dir, Operation::Stow);
-    let packages = ["pkgA".to_string(), "pkgB".to_string()];
-    run(&config, &packages, &empty_patterns()).unwrap();
+    let stow = make_config(&stow_dir, &target_dir, Operation::Stow);
+    let unstow = make_config(&stow_dir, &target_dir, Operation::Unstow);
+    let [pkg_a, pkg_b] = ["pkgA", "pkgB"].map(String::from);
+    let assert_conflict = |packages: &[String]| {
+        let before = list_tree(&target_dir);
+        let result = run(&stow, packages, &empty_patterns());
+        assert!(
+            matches!(result, Err(StowError::Conflicts(_))),
+            "{packages:?}: {result:?}"
+        );
+        assert_eq!(list_tree(&target_dir), before, "{packages:?}");
+    };
 
-    assert_eq!(fs::read_link(&link_a).unwrap(), link_target);
+    assert_conflict(&[pkg_a.clone(), pkg_b.clone()]);
+    assert_conflict(&[pkg_b.clone(), pkg_a.clone()]);
+
+    // Also when the package with the symlink is already stowed, which it can
+    // still be again, and unstowed.
+    for _ in 0..2 {
+        run(&stow, slice::from_ref(&pkg_a), &empty_patterns()).unwrap();
+        assert_eq!(
+            fs::read_to_string(target_dir.join("a/b/d/one")).unwrap(),
+            "one"
+        );
+        assert_conflict(slice::from_ref(&pkg_b));
+    }
+    run(&unstow, &[pkg_a], &empty_patterns()).unwrap();
+    assert!(list_tree(&target_dir).is_empty());
     assert_eq!(list_tree(&stow_dir), stow_tree);
-    let read = |path: &str| fs::read_to_string(target_dir.join(path)).unwrap();
-    assert_eq!(read("a/b/d/one"), "one");
-    assert_eq!(read("a/b/d/two"), "two");
 }
 
 #[test]
@@ -472,6 +491,36 @@ fn test_link_to_outside_directory_is_not_unfolded() {
 
     assert!(matches!(error, StowError::Conflicts(_)), "{error}");
     assert_eq!(list_links(&target_dir), links);
+}
+
+/// Once stowed, a directory of a package that a nested path names, and that is
+/// a symlink out of the stow directory, leads outside too. That conflict has to
+/// be found before the first package is stowed.
+#[cfg(unix)]
+#[test]
+fn test_nested_package_leading_outside_is_not_unfolded() {
+    let tmp = TempDir::new().unwrap();
+    let stow_dir = tmp.path().join("stow");
+    let target_dir = tmp.path().join("target");
+    fs::create_dir_all(&target_dir).unwrap();
+    write_file(&tmp.path().join("outside/dir/one"), "one");
+    fs::create_dir_all(stow_dir.join("nested")).unwrap();
+    std::os::unix::fs::symlink("../../outside", stow_dir.join("nested/pkgA")).unwrap();
+    write_file(&stow_dir.join("pkgB/dir/two"), "two");
+    let packages = ["nested/pkgA".to_string(), "pkgB".to_string()];
+    let assert_conflict = |operation| {
+        let links = list_links(&target_dir);
+        let config = make_config(&stow_dir, &target_dir, operation);
+        let error = run(&config, &packages, &empty_patterns()).unwrap_err();
+        assert!(matches!(error, StowError::Conflicts(_)), "{error}");
+        assert_eq!(list_links(&target_dir), links);
+    };
+
+    assert_conflict(Operation::Stow);
+
+    let config = make_config(&stow_dir, &target_dir, Operation::Stow);
+    run(&config, &packages[1..], &empty_patterns()).unwrap();
+    assert_conflict(Operation::Restow);
 }
 
 /// Leading to the same file outside the stow directory does not make one
