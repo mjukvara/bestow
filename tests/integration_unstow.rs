@@ -3,7 +3,7 @@ use std::path::Path;
 
 use tempfile::TempDir;
 
-use bestow::{Config, Operation, ignore::Patterns, run};
+use bestow::{Config, Operation, ignore::Patterns, run, symlink::create_symlink};
 
 fn make_config(stow_dir: &Path, target_dir: &Path, op: Operation) -> Config {
     Config {
@@ -376,4 +376,119 @@ fn test_unstow_keeps_other_broken_links() {
     for (link, _) in links {
         assert!(is_symlink(&target_dir.join(link)), "{link} should be kept");
     }
+}
+
+/// Makes `stow/p` a symlink to `repo`, which has `files`. Returns the stow and
+/// target directories.
+fn make_linked_package(tmp: &TempDir, files: &[&str]) -> [std::path::PathBuf; 2] {
+    // Resolved, so that links can be compared with paths in it.
+    let root = fs::canonicalize(tmp.path()).unwrap();
+    let [stow_dir, target_dir] = ["stow", "target"].map(|dir| root.join(dir));
+    fs::create_dir_all(&stow_dir).unwrap();
+    fs::create_dir_all(&target_dir).unwrap();
+    for file in files {
+        write_file(&root.join("repo").join(file), file);
+    }
+    create_symlink(&Path::new("..").join("repo"), &stow_dir.join("p")).unwrap();
+    [stow_dir, target_dir]
+}
+
+fn run_operation(stow_dir: &Path, target_dir: &Path, op: Operation, packages: &[&str]) {
+    let packages: Vec<_> = packages.iter().map(|p| p.to_string()).collect();
+    let config = make_config(stow_dir, target_dir, op);
+    run(&config, &packages, &empty_patterns()).unwrap();
+}
+
+fn sorted_links(dir: &Path) -> Vec<String> {
+    let mut links = Vec::new();
+    list_links(dir, "", &mut links);
+    links.sort();
+    links
+}
+
+#[test]
+fn test_package_that_is_symlink() {
+    let tmp = TempDir::new().unwrap();
+    let [stow_dir, target_dir] = make_linked_package(&tmp, &["a", "gone", "bin/x"]);
+    // A symlink in the package is the package's file, whatever it leads to.
+    create_symlink(Path::new("a"), &tmp.path().join("repo/link")).unwrap();
+
+    let stow = |op| run_operation(&stow_dir, &target_dir, op, &["p"]);
+    stow(Operation::Stow);
+    let link = fs::read_link(target_dir.join("bin")).unwrap();
+    assert_eq!(link, Path::new("../stow/p/bin"));
+
+    stow(Operation::Stow);
+    assert_eq!(sorted_links(&target_dir), ["a", "bin", "gone", "link"]);
+
+    fs::remove_file(tmp.path().join("repo/gone")).unwrap();
+    stow(Operation::Restow);
+    assert_eq!(sorted_links(&target_dir), ["a", "bin", "link"]);
+
+    stow(Operation::Unstow);
+    assert_eq!(fs::read_dir(&target_dir).unwrap().count(), 0);
+}
+
+#[test]
+fn test_package_that_is_symlink_shares_directory() {
+    let tmp = TempDir::new().unwrap();
+    let [stow_dir, target_dir] = make_linked_package(&tmp, &["bin/x"]);
+    write_file(&stow_dir.join("q/bin/y"), "y");
+
+    for packages in [["p", "q"], ["q", "p"]] {
+        let stow = |op, packages: &[&str]| run_operation(&stow_dir, &target_dir, op, packages);
+        stow(Operation::Stow, &packages);
+        stow(Operation::Stow, &packages);
+        let link = fs::read_link(target_dir.join("bin/x")).unwrap();
+        assert_eq!(link, Path::new("../../stow/p/bin/x"));
+
+        stow(Operation::Unstow, &["p"]);
+        assert_eq!(sorted_links(&target_dir), ["bin/y"]);
+        stow(Operation::Unstow, &["q"]);
+        assert_eq!(fs::read_dir(&target_dir).unwrap().count(), 0);
+    }
+}
+
+/// Older versions linked straight to the directory that the package leads to.
+#[test]
+fn test_unstow_old_links_of_package_that_is_symlink() {
+    let tmp = TempDir::new().unwrap();
+    let [stow_dir, target_dir] = make_linked_package(&tmp, &["a", "bin/x"]);
+    let outside = tmp.path().join("outside");
+    write_file(&outside, "outside");
+    for name in ["link", "old-link"] {
+        create_symlink(&outside, &tmp.path().join("repo").join(name)).unwrap();
+    }
+
+    for name in ["a", "bin", "gone", "old-link"] {
+        create_symlink(
+            &Path::new("..").join("repo").join(name),
+            &target_dir.join(name),
+        )
+        .unwrap();
+    }
+    // The user's own, though it leads to the same file as the package's symlink.
+    create_symlink(&outside, &target_dir.join("link")).unwrap();
+
+    run_operation(&stow_dir, &target_dir, Operation::Unstow, &["p"]);
+
+    assert_eq!(sorted_links(&target_dir), ["link"]);
+}
+
+/// The links in the target are then also files of the package.
+#[test]
+fn test_unstow_package_that_leads_to_target_keeps_links() {
+    let tmp = TempDir::new().unwrap();
+    let stow_dir = tmp.path().join("stow");
+    let target_dir = tmp.path().join("target");
+    fs::create_dir_all(&stow_dir).unwrap();
+    write_file(&target_dir.join("a"), "a");
+    create_symlink(Path::new("a"), &target_dir.join("link")).unwrap();
+    create_symlink(Path::new("missing"), &target_dir.join("broken")).unwrap();
+    create_symlink(&Path::new("..").join("target"), &stow_dir.join("p")).unwrap();
+
+    run_operation(&stow_dir, &target_dir, Operation::Unstow, &["p"]);
+
+    assert!(is_symlink(&target_dir.join("link")));
+    assert!(is_symlink(&target_dir.join("broken")));
 }

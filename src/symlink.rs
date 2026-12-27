@@ -76,19 +76,50 @@ pub fn is_symlink(path: &Path) -> bool {
 /// symlink there, as that one is part of a package. Any other link is fully
 /// resolved.
 pub fn link_destination(path: &Path, stow_dir: &Path) -> Result<PathBuf, StowError> {
-    // Joining an absolute link target replaces the parent.
-    let named = path
-        .parent()
-        .unwrap_or(Path::new("."))
-        .join(read_link_target(path)?);
+    let named = named_path(path)?;
 
-    if let (Some(parent), Some(name)) = (named.parent(), named.file_name()) {
-        let in_real_dir = canonical(parent).join(name);
-        if in_real_dir.starts_with(canonical(stow_dir)) {
-            return Ok(in_real_dir);
-        }
+    if let (Some(parent), Some(name)) = (named.parent(), named.file_name())
+        && let Some(dir) = resolve_in_stow_dir(parent, stow_dir)
+    {
+        return Ok(dir.join(name));
     }
     Ok(canonical(&named))
+}
+
+/// Returns the path that the symlink at `path` names, with only the directory it
+/// is in resolved, so that it may be a symlink itself.
+pub fn link_destination_unfollowed(path: &Path) -> Result<PathBuf, StowError> {
+    let named = named_path(path)?;
+    Ok(match (named.parent(), named.file_name()) {
+        (Some(parent), Some(name)) => canonical(parent).join(name),
+        _ => canonical(&named),
+    })
+}
+
+/// Returns the unresolved path that the symlink at `path` names.
+fn named_path(path: &Path) -> Result<PathBuf, StowError> {
+    // Joining an absolute link target replaces the parent.
+    Ok(path
+        .parent()
+        .unwrap_or(Path::new("."))
+        .join(read_link_target(path)?))
+}
+
+/// Resolve all symlinks in `path`, except that a package which is itself a
+/// symlink out of `stow_dir` keeps its path there. Returns `None` if this leads
+/// out of the stow directory.
+pub fn resolve_in_stow_dir(path: &Path, stow_dir: &Path) -> Option<PathBuf> {
+    let stow_dir = canonical(stow_dir);
+    let resolved = canonical(path);
+    if resolved.starts_with(&stow_dir) {
+        return Some(resolved);
+    }
+    let package = path
+        .ancestors()
+        .find(|dir| dir.parent().is_some_and(|p| canonical(p) == stow_dir))?;
+    let package_dir = stow_dir.join(package.file_name()?);
+    let inside = resolved.strip_prefix(canonical(&package_dir)).ok()?;
+    Some(package_dir.join(inside))
 }
 
 /// Resolve all symlinks in `path`. What does not exist is kept by name, below

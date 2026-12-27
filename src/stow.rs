@@ -6,7 +6,10 @@ use crate::{
     Config, StowError,
     conflict::{ConflictKind, ConflictSet},
     ignore::Patterns,
-    symlink::{canonical, create_symlink, is_symlink, link_destination, remove_symlink},
+    symlink::{
+        canonical, create_symlink, is_symlink, link_destination, link_destination_unfollowed,
+        remove_symlink, resolve_in_stow_dir,
+    },
 };
 
 /// Appended to a package file's name for the copy made when adopting a file
@@ -215,8 +218,9 @@ impl StowPlan {
     }
 }
 
-/// Returns the resolved directory of `package`, whose name must not lead out of
-/// the stow directory.
+/// Returns the directory of `package`, whose name must not lead out of the stow
+/// directory. It is resolved, unless the package is a symlink to somewhere else:
+/// links have to go through the stow directory to be recognised as a package's.
 fn find_package_dir(package: &str, config: &Config) -> Result<PathBuf, StowError> {
     let mut components = Path::new(package).components().peekable();
     if components.peek().is_none() || !components.all(|c| matches!(c, Component::Normal(_))) {
@@ -228,7 +232,13 @@ fn find_package_dir(package: &str, config: &Config) -> Result<PathBuf, StowError
     }
     // Canonicalize so relative symlink targets are computed correctly on
     // platforms where temp/home dirs involve symlinks (e.g. /var → /private/var on macOS).
-    Ok(std::fs::canonicalize(&package_dir).unwrap_or(package_dir))
+    let stow_dir = canonical(&config.stow_dir);
+    let resolved = canonical(&package_dir);
+    if resolved.starts_with(&stow_dir) {
+        Ok(resolved)
+    } else {
+        Ok(stow_dir.join(package))
+    }
 }
 
 /// Add the actions for stowing a single package to `plan`.
@@ -325,12 +335,15 @@ fn plan_stow_dir(
             Existing::Link(owner) if owner.starts_with(&stow_dir) => {
                 if leads_to_package_path(&owner, &src_path, &stow_dir) {
                     // Already stowed
-                } else if src_is_dir && owner.is_dir() && is_in_stow_dir(&owner, &config.stow_dir) {
+                } else if src_is_dir
+                    && owner.is_dir()
+                    && let Some(owner_dir) = resolve_in_stow_dir(&owner, &stow_dir)
+                {
                     // A different package owns this directory -- unfold and merge.
                     // With nothing to merge, unfolding could leave an empty
                     // directory that no package's links lead unstowing to.
                     if has_entries_to_stow(&src_path, patterns)? {
-                        plan.unfold(dst_path.clone(), canonical(&owner));
+                        plan.unfold(dst_path.clone(), owner_dir);
                         plan_stow_dir(&src_path, &dst_path, config, patterns, conflicts, plan)?;
                     }
                 } else if patterns.should_defer(&dst_path) {
@@ -450,9 +463,10 @@ fn plan_unstow_dir(
             // Older versions linked to what a symlink in a package resolves to.
             // A link that names a symlink in another package is that package's,
             // even if it ends at this file.
-            let destination = link_destination(&dst_path, &stow_dir)?;
+            let destination = destination_for_package(&dst_path, package_dir, &stow_dir)?;
             if destination.starts_with(&stow_dir)
-                && (destination == src_path || destination == canonical(&src_path))
+                && (destination == src_path
+                    || resolve_in_stow_dir(&src_path, &stow_dir).as_ref() == Some(&destination))
             {
                 plan.unlink(dst_path);
             }
@@ -462,6 +476,35 @@ fn plan_unstow_dir(
     }
     plan_unlink_gone(package_dir, dst_dir, config, patterns, plan);
     Ok(())
+}
+
+/// Returns where the symlink at `path` leads, like `link_destination`, when
+/// unstowing the package at `package_dir`. `stow_dir` must be canonical.
+///
+/// For a package that is a symlink, older versions linked straight to the
+/// directory it leads to. Such a link is returned as if it went through the stow
+/// directory.
+fn destination_for_package(
+    path: &Path,
+    package_dir: &Path,
+    stow_dir: &Path,
+) -> Result<PathBuf, StowError> {
+    let destination = link_destination(path, stow_dir)?;
+    let resolved_package = canonical(package_dir);
+    if destination.starts_with(stow_dir) || resolved_package.starts_with(stow_dir) {
+        return Ok(destination);
+    }
+    // The package may lead to a directory that contains the target. Links in
+    // there may be the package's own files.
+    if canonical(path.parent().unwrap_or(path)).starts_with(&resolved_package) {
+        return Ok(destination);
+    }
+    Ok(
+        match link_destination_unfollowed(path)?.strip_prefix(&resolved_package) {
+            Ok(inside) => package_dir.join(inside),
+            Err(_) => destination,
+        },
+    )
 }
 
 /// Plan removing the links in `dst_dir` that lead to files gone from the package
@@ -488,7 +531,7 @@ fn plan_unlink_gone(
         if !is_symlink(&path) || patterns.should_ignore(&path) {
             continue;
         }
-        let Ok(destination) = link_destination(&path, &stow_dir) else {
+        let Ok(destination) = destination_for_package(&path, package_dir, &stow_dir) else {
             continue;
         };
         if destination.starts_with(&stow_dir)
@@ -554,10 +597,13 @@ pub fn execute_actions(
                 dir,
                 existing_link_target,
             } => {
-                // Resolve the existing target dir. Joining an absolute path
-                // replaces the parent.
+                // Resolve the existing target dir, but keep the links in the
+                // stow directory if the package is a symlink. Joining an
+                // absolute path replaces the parent.
                 let parent = dir.parent().unwrap_or(Path::new("."));
-                let abs_target = canonical(&parent.join(existing_link_target));
+                let abs_target = parent.join(existing_link_target);
+                let abs_target = resolve_in_stow_dir(&abs_target, &config.stow_dir)
+                    .unwrap_or_else(|| canonical(&abs_target));
 
                 // Remove the folded symlink
                 remove_symlink(dir)?;
