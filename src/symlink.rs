@@ -105,21 +105,22 @@ fn named_path(path: &Path) -> Result<PathBuf, StowError> {
         .join(read_link_target(path)?))
 }
 
-/// Resolve all symlinks in `path`, except that a package which is itself a
-/// symlink out of `stow_dir` keeps its path there. Returns `None` if this leads
-/// out of the stow directory.
+/// Resolve all symlinks in `path`, except that one which leads out of
+/// `stow_dir`, such as a package that is itself a symlink, keeps its path there.
+/// Returns `None` if this leads out of the stow directory.
 pub fn resolve_in_stow_dir(path: &Path, stow_dir: &Path) -> Option<PathBuf> {
     let stow_dir = canonical(stow_dir);
     let resolved = canonical(path);
     if resolved.starts_with(&stow_dir) {
         return Some(resolved);
     }
-    let package = path
-        .ancestors()
-        .find(|dir| dir.parent().is_some_and(|p| canonical(p) == stow_dir))?;
-    let package_dir = stow_dir.join(package.file_name()?);
-    let inside = resolved.strip_prefix(canonical(&package_dir)).ok()?;
-    Some(package_dir.join(inside))
+    let (link, parent) = path.ancestors().find_map(|link| {
+        let parent = canonical(link.parent()?);
+        parent.starts_with(&stow_dir).then_some((link, parent))
+    })?;
+    let link = parent.join(link.file_name()?);
+    let inside = resolved.strip_prefix(canonical(&link)).ok()?;
+    Some(link.join(inside))
 }
 
 /// Resolve all symlinks in `path`. What does not exist is kept by name, below

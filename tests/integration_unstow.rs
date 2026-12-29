@@ -1,5 +1,5 @@
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use tempfile::TempDir;
 
@@ -495,18 +495,20 @@ fn test_unstow_keeps_other_broken_links() {
     }
 }
 
-/// Makes `stow/p` a symlink to `repo`, which has `files`. Returns the stow and
-/// target directories.
-fn make_linked_package(tmp: &TempDir, files: &[&str]) -> [std::path::PathBuf; 2] {
+/// Makes `package` in the stow directory a symlink to `repo`, which has `files`.
+/// Returns the stow and target directories.
+fn make_linked_package(tmp: &TempDir, package: &str, files: &[&str]) -> [PathBuf; 2] {
     // Resolved, so that links can be compared with paths in it.
     let root = fs::canonicalize(tmp.path()).unwrap();
     let [stow_dir, target_dir] = ["stow", "target"].map(|dir| root.join(dir));
-    fs::create_dir_all(&stow_dir).unwrap();
+    let package_dir = stow_dir.join(package);
+    fs::create_dir_all(package_dir.parent().unwrap()).unwrap();
     fs::create_dir_all(&target_dir).unwrap();
     for file in files {
         write_file(&root.join("repo").join(file), file);
     }
-    create_symlink(&Path::new("..").join("repo"), &stow_dir.join("p")).unwrap();
+    let to_root: PathBuf = Path::new(package).components().map(|_| "..").collect();
+    create_symlink(&to_root.join("repo"), &package_dir).unwrap();
     [stow_dir, target_dir]
 }
 
@@ -523,54 +525,78 @@ fn sorted_links(dir: &Path) -> Vec<String> {
     links
 }
 
+/// Paths of a package that is a symlink, directly in the stow directory or not.
+const LINKED_PACKAGES: [&str; 2] = ["p", "nested/p"];
+
 #[test]
 fn test_package_that_is_symlink() {
-    let tmp = TempDir::new().unwrap();
-    let [stow_dir, target_dir] = make_linked_package(&tmp, &["a", "gone", "bin/x"]);
-    // A symlink in the package is the package's file, whatever it leads to.
-    create_symlink(Path::new("a"), &tmp.path().join("repo/link")).unwrap();
+    for package in LINKED_PACKAGES {
+        let tmp = TempDir::new().unwrap();
+        let [stow_dir, target_dir] = make_linked_package(&tmp, package, &["a", "gone", "bin/x"]);
+        // A symlink in the package is the package's file, whatever it leads to.
+        create_symlink(Path::new("a"), &tmp.path().join("repo/link")).unwrap();
 
-    let stow = |op| run_operation(&stow_dir, &target_dir, op, &["p"]);
-    stow(Operation::Stow);
-    let link = fs::read_link(target_dir.join("bin")).unwrap();
-    assert_eq!(link, Path::new("../stow/p/bin"));
+        let stow = |op| run_operation(&stow_dir, &target_dir, op, &[package]);
+        stow(Operation::Stow);
+        let link = fs::read_link(target_dir.join("bin")).unwrap();
+        assert_eq!(link, Path::new("../stow").join(package).join("bin"));
 
-    stow(Operation::Stow);
-    assert_eq!(sorted_links(&target_dir), ["a", "bin", "gone", "link"]);
+        stow(Operation::Stow);
+        assert_eq!(sorted_links(&target_dir), ["a", "bin", "gone", "link"]);
 
-    fs::remove_file(tmp.path().join("repo/gone")).unwrap();
-    stow(Operation::Restow);
-    assert_eq!(sorted_links(&target_dir), ["a", "bin", "link"]);
+        fs::remove_file(tmp.path().join("repo/gone")).unwrap();
+        stow(Operation::Restow);
+        assert_eq!(sorted_links(&target_dir), ["a", "bin", "link"]);
 
-    stow(Operation::Unstow);
-    assert_eq!(fs::read_dir(&target_dir).unwrap().count(), 0);
+        stow(Operation::Unstow);
+        assert_eq!(fs::read_dir(&target_dir).unwrap().count(), 0);
+    }
 }
 
 #[test]
 fn test_package_that_is_symlink_shares_directory() {
-    let tmp = TempDir::new().unwrap();
-    let [stow_dir, target_dir] = make_linked_package(&tmp, &["bin/x"]);
-    write_file(&stow_dir.join("q/bin/y"), "y");
+    for package in LINKED_PACKAGES {
+        let tmp = TempDir::new().unwrap();
+        let [stow_dir, target_dir] = make_linked_package(&tmp, package, &["bin/x"]);
+        write_file(&stow_dir.join("q/bin/y"), "y");
 
-    for packages in [["p", "q"], ["q", "p"]] {
-        let stow = |op, packages: &[&str]| run_operation(&stow_dir, &target_dir, op, packages);
-        stow(Operation::Stow, &packages);
-        stow(Operation::Stow, &packages);
-        let link = fs::read_link(target_dir.join("bin/x")).unwrap();
-        assert_eq!(link, Path::new("../../stow/p/bin/x"));
+        for packages in [[package, "q"], ["q", package]] {
+            let stow = |op, packages: &[&str]| run_operation(&stow_dir, &target_dir, op, packages);
+            stow(Operation::Stow, &packages);
+            stow(Operation::Stow, &packages);
+            let link = fs::read_link(target_dir.join("bin/x")).unwrap();
+            assert_eq!(link, Path::new("../../stow").join(package).join("bin/x"));
 
-        stow(Operation::Unstow, &["p"]);
-        assert_eq!(sorted_links(&target_dir), ["bin/y"]);
-        stow(Operation::Unstow, &["q"]);
-        assert_eq!(fs::read_dir(&target_dir).unwrap().count(), 0);
+            stow(Operation::Unstow, &[package]);
+            assert_eq!(sorted_links(&target_dir), ["bin/y"]);
+            stow(Operation::Unstow, &["q"]);
+            assert_eq!(fs::read_dir(&target_dir).unwrap().count(), 0);
+        }
     }
+}
+
+/// The package can then be named by two paths in the stow directory.
+#[test]
+fn test_package_that_is_symlink_below_symlink_in_stow_dir() {
+    let tmp = TempDir::new().unwrap();
+    let [stow_dir, target_dir] = make_linked_package(&tmp, "nested/p", &["a"]);
+    create_symlink(Path::new("nested"), &stow_dir.join("alias")).unwrap();
+
+    let stow = |op, package| run_operation(&stow_dir, &target_dir, op, &[package]);
+    stow(Operation::Stow, "alias/p");
+    stow(Operation::Stow, "alias/p");
+    stow(Operation::Stow, "nested/p");
+    assert_eq!(sorted_links(&target_dir), ["a"]);
+
+    stow(Operation::Unstow, "alias/p");
+    assert_eq!(sorted_links(&target_dir), [""; 0]);
 }
 
 /// Older versions linked straight to the directory that the package leads to.
 #[test]
 fn test_unstow_old_links_of_package_that_is_symlink() {
     let tmp = TempDir::new().unwrap();
-    let [stow_dir, target_dir] = make_linked_package(&tmp, &["a", "bin/x"]);
+    let [stow_dir, target_dir] = make_linked_package(&tmp, "p", &["a", "bin/x"]);
     let outside = tmp.path().join("outside");
     write_file(&outside, "outside");
     for name in ["link", "old-link"] {

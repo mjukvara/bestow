@@ -245,13 +245,8 @@ fn find_package_dir(package: &str, config: &Config) -> Result<PathBuf, StowError
     }
     // Canonicalize so relative symlink targets are computed correctly on
     // platforms where temp/home dirs involve symlinks (e.g. /var → /private/var on macOS).
-    let stow_dir = canonical(&config.stow_dir);
-    let resolved = canonical(&package_dir);
-    if resolved.starts_with(&stow_dir) {
-        Ok(resolved)
-    } else {
-        Ok(stow_dir.join(path))
-    }
+    Ok(resolve_in_stow_dir(&package_dir, &config.stow_dir)
+        .unwrap_or_else(|| canonical(&config.stow_dir).join(path)))
 }
 
 /// Add the actions for stowing a single package to `plan`.
